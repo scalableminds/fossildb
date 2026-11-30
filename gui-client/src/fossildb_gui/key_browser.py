@@ -287,7 +287,8 @@ class KeyBrowser(QWidget):
 
     def _key_deleted(self, key: str) -> None:
         self._model.remove(key)
-        self.record.show_key(None)
+        if self.record.key == key:  # unless the user selected another key meanwhile
+            self.record.show_key(None)
 
     # Deleting by prefix
 

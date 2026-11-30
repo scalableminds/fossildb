@@ -160,9 +160,9 @@ class MainWindow(QMainWindow):
     # Tabs
 
     def open_collection(self, name: str) -> None:
-        for index in range(1, self._tabs.count()):
-            if self._tabs.widget(index).collection == name:
-                self._tabs.setCurrentIndex(index)
+        for browser in self._browsers():
+            if browser.collection == name:
+                self._tabs.setCurrentWidget(browser)
                 return
         settings.add_recent_collection(self._spec.label, name)
         browser = KeyBrowser(self._connection, name, self._runner, self._schemas, self)
@@ -172,8 +172,8 @@ class MainWindow(QMainWindow):
         """Shows everything again, e.g. after the size units changed."""
         (self._decimal_action if fmt.is_decimal() else self._binary_action).setChecked(True)
         self._overview.redisplay()
-        for index in range(1, self._tabs.count()):
-            self._tabs.widget(index).record.redisplay()
+        for browser in self._browsers():
+            browser.record.redisplay()
 
     def _switch_tab(self, step: int) -> None:
         count = self._tabs.count()
@@ -181,13 +181,18 @@ class MainWindow(QMainWindow):
             self._tabs.setCurrentIndex((self._tabs.currentIndex() + step) % count)
 
     def _close_tab(self, index: int) -> None:
-        if index > 0:
-            widget = self._tabs.widget(index)
+        widget = self._tabs.widget(index)
+        if isinstance(widget, KeyBrowser):  # the overview stays
             self._tabs.removeTab(index)
             widget.deleteLater()
 
     def _close_current_tab(self) -> None:
         self._close_tab(self._tabs.currentIndex())
+
+    def _browsers(self) -> list[KeyBrowser]:
+        """The collection tabs. Tabs can be moved, so the overview isn't necessarily the first one."""
+        widgets = (self._tabs.widget(index) for index in range(self._tabs.count()))
+        return [widget for widget in widgets if isinstance(widget, KeyBrowser)]
 
     def _current_browser(self) -> KeyBrowser | None:
         widget = self._tabs.currentWidget()
@@ -206,13 +211,10 @@ class MainWindow(QMainWindow):
     # Refreshing
 
     def _refresh(self) -> None:
-        # Values shown before may have changed on the server, e.g. by a migration, so no tab may show them from memory
-        for index in range(1, self._tabs.count()):
-            self._tabs.widget(index).record.clear_cache()
-        browser = self._current_browser()
-        if browser is not None:
+        # Data may have changed on the server, e.g. by a migration, so all tabs load again and forget cached values
+        for browser in self._browsers():
             browser.refresh()
-        else:
+        if self._current_browser() is None:
             self.refresh_info()
 
     def refresh_info(self, quiet: bool = False) -> None:
@@ -260,8 +262,8 @@ class MainWindow(QMainWindow):
         idle = not self._running
         for action in (self._compact_action, self._backup_action, self._export_action):
             action.setEnabled(self.writes_enabled and idle)
-        for index in range(1, self._tabs.count()):
-            self._tabs.widget(index).update_write_actions()
+        for browser in self._browsers():
+            browser.update_write_actions()
 
     def show_status(self, message: str, timeout_ms: int = 0) -> None:
         if message:
@@ -403,7 +405,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         settings.set_window_geometry(self.saveGeometry())
-        self._runner.submit(self._connection.close)
+        # Right away, not in the background: on quit, the task runner drops queued tasks, and closing cancels running
+        # calls, e.g. a compaction, whose worker threads would otherwise keep the process alive until they finish
+        self._connection.close()
         super().closeEvent(event)
 
     # Default size, as share of the screen's available area

@@ -96,13 +96,10 @@ class RecordView(QWidget):
         self.versions.show_key(key, select, version_count)
         self.update_write_actions()
 
-    def clear_cache(self) -> None:
-        """Forgets the values kept in memory, so that they are loaded from the server again when shown."""
-        self._values.clear()
-
     def reload(self) -> None:
         """Loads the versions and the shown value again from the server."""
-        self.clear_cache()
+        # show_key also drops loads still running, so that values read before can't get into the cache again
+        self._values.clear()
         self.show_key(self._key, select=self._version)
 
     def redisplay(self) -> None:
@@ -215,10 +212,16 @@ class RecordView(QWidget):
             # Whether versions are left decides between showing the key again and removing it from the list
             self._runner.submit(
                 lambda: self._connection.list_versions(self._collection, key, 1),
-                lambda versions: self.key_deleted.emit(key) if not versions else self.show_key(key),
+                lambda versions: self._deleted_versions_listed(key, versions),
                 context=self,
             )
 
         self._runner.submit(
             delete, deleted, lambda e: QMessageBox.critical(self, "Delete failed", str(e)), context=self
         )
+
+    def _deleted_versions_listed(self, key: str, versions: list[int]) -> None:
+        if not versions:
+            self.key_deleted.emit(key)
+        elif self._key == key:  # unless the user selected another key meanwhile
+            self.show_key(key)

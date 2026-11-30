@@ -93,7 +93,12 @@ def _as_json(text: str, size: int) -> tuple[str | None, list[Node] | None, str |
         value = json.loads(text)
     except ValueError as e:
         return None, None, f"Not valid JSON: {e}"
-    return json.dumps(value, indent=2, ensure_ascii=False), json_tree.json_nodes(value), None
+    except RecursionError:
+        return None, None, "The JSON is nested too deeply to show."
+    try:
+        return json.dumps(value, indent=2, ensure_ascii=False), json_tree.json_nodes(value), None
+    except RecursionError:
+        return None, None, "The JSON is nested too deeply to show."
 
 
 def _decode_typed(data: bytes, message_class):

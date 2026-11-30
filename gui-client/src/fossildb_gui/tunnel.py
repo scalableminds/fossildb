@@ -50,6 +50,7 @@ class SshTunnel:
             "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=30",
             "-L", f"127.0.0.1:{self.local_port}:{self.remote_host}:{self.remote_port}",
+            "--",  # a host starting with "-" would otherwise be an option, e.g. -oProxyCommand=…
             self.ssh_host,
         ]  # fmt: skip
         self._process = subprocess.Popen(

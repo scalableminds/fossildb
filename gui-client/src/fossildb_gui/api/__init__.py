@@ -1,8 +1,7 @@
 """The FossilDB gRPC API, generated from ../src/main/protobuf/fossildbapi.proto.
 
 The generated modules are not checked in. They are (re)generated on import when the .proto file is newer, using the
-protoc bundled with grpcio-tools, so they always match the installed protobuf runtime. Packaged builds contain the
-generated modules and no .proto file, so nothing is generated there.
+protoc bundled with grpcio-tools, so they always match the installed protobuf runtime.
 """
 
 from pathlib import Path

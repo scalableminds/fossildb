@@ -21,7 +21,11 @@ listener = socket.create_server(("127.0.0.1", int(local_port)))
 def pipe(a, b):
     while data := a.recv(65536):
         b.sendall(data)
-    b.close()
+    # Passes the end of data on. close() would not, while the other direction's thread still waits in b.recv().
+    try:
+        b.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
 while True:
     client, _ = listener.accept()
     try:
