@@ -1,9 +1,14 @@
 package com.scalableminds.fossildb.db
 
-import java.nio.file.{Path, Paths}
+import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.atomic.AtomicBoolean
 
-class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String], rocksdbOptionsFile: Option[String]) {
+case class DatabaseInfo(dataDir: String, backupDir: String, rocksOptionsFile: Option[String], diskTotalBytes: Long,
+                        diskUsableBytes: Long, backupInProgress: Boolean, compactionInProgress: Boolean,
+                        rocksDBInfo: RocksDBInfo)
+
+class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String], rocksdbOptionsFile: Option[String],
+                   blockCacheSizeMB: Long) {
 
   private var rocksDBManager: Option[RocksDBManager] = None
   private var stores: Option[Map[String, VersionedKeyValueStore]] = None
@@ -12,7 +17,7 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
 
   private def reInitialize(): Unit = {
     rocksDBManager.foreach(_.close())
-    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile))
+    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile, blockCacheSizeMB))
     stores = Some(columnFamilies.map { cf =>
       val store: VersionedKeyValueStore = new VersionedKeyValueStore(rocksDBManager.get.getStoreForColumnFamily(cf).get)
       cf -> store
@@ -32,9 +37,11 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
 
   private val backupInProgress = new AtomicBoolean(false)
   private val restoreInProgress = new AtomicBoolean(false)
+  private val compactionInProgress = new AtomicBoolean(false)
 
   private def failDuringRestore(): Unit = if (restoreInProgress.get) throw new Exception("Unavailable during restore-from-backup operation")
   private def failDuringBackup(): Unit = if (backupInProgress.get) throw new Exception("Unavailable during backup")
+  private def failDuringCompaction(): Unit = if (compactionInProgress.get) throw new Exception("Unavailable during compaction")
 
 
   def backup: Option[BackupInfo] = {
@@ -52,6 +59,7 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
 
   def restoreFromBackup(): Unit = {
     failDuringBackup()
+    failDuringCompaction()
     if (restoreInProgress.compareAndSet(false, true)) {
       try {
         rocksDBManager.get.restoreFromBackup(backupDir)
@@ -67,12 +75,35 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
   def compactAllData(): Unit = {
     failDuringBackup()
     failDuringRestore()
-    rocksDBManager.get.compactAllData()
+    if (compactionInProgress.compareAndSet(false, true)) {
+      try {
+        rocksDBManager.get.compactAllData()
+      } finally {
+        compactionInProgress.set(false)
+      }
+    } else {
+      throw new Exception("Compaction already in progress")
+    }
   }
 
   def exportDB(newDataDir: String, newOptionsFilePathOpt: Option[String]): Unit = {
     failDuringRestore()
     rocksDBManager.get.exportToNewDB(Paths.get(newDataDir), newOptionsFilePathOpt)
+  }
+
+  def databaseInfo: DatabaseInfo = {
+    failDuringRestore()
+    val fileStore = Files.getFileStore(dataDir)
+    DatabaseInfo(
+      dataDir = dataDir.toAbsolutePath.toString,
+      backupDir = backupDir.toAbsolutePath.toString,
+      rocksOptionsFile = rocksdbOptionsFile,
+      diskTotalBytes = fileStore.getTotalSpace,
+      diskUsableBytes = fileStore.getUsableSpace,
+      backupInProgress = backupInProgress.get,
+      compactionInProgress = compactionInProgress.get,
+      rocksDBInfo = rocksDBManager.get.databaseInfo()
+    )
   }
 
   def close: Unit = {

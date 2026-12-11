@@ -40,7 +40,7 @@ class FossilDBSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHelpers
 
     val columnFamilies = List(collectionA, collectionB)
 
-    val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None)
+    val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
 
     serverOpt.foreach(_.stop())
     serverOpt = Some(new FossilDBServer(storeManager, port, ExecutionContext.global))
@@ -106,6 +106,12 @@ class FossilDBSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHelpers
     val reply3 = client.get(GetRequest(collectionA, aNotherKey))
     assert(reply3.actualVersion == 5)
     assert(reply3.value == testData3)
+  }
+
+  it should "write nothing if one of the keys is invalid" in {
+    val reply = client.putMultipleKeysWithMultipleVersions(PutMultipleKeysWithMultipleVersionsRequest(collectionA, Seq(VersionedKeyValuePairProto(aKey, 0, testData1), VersionedKeyValuePairProto(aNotherKey, 0, testData2), VersionedKeyValuePairProto("invalid@key", 0, testData3))))
+    assert(!reply.success)
+    assert(client.listKeys(ListKeysRequest(collectionA)).keys.isEmpty)
   }
 
   "Get" should "return matching value after matching Put" in {
@@ -544,7 +550,7 @@ class FossilDBSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHelpers
     assert(client.exportDB(ExportDBRequest(exportDir.toString)).success)
 
     // fails with a lock error if the export did not close the new DB
-    val exportedStoreManager = new StoreManager(exportDir, backupDir, List(collectionA, collectionB), None)
+    val exportedStoreManager = new StoreManager(exportDir, backupDir, List(collectionA, collectionB), None, ConfigDefaults.blockCacheSizeMB)
     try {
       def read(collection: String, key: String) = {
         val store = exportedStoreManager.getStore(collection)
@@ -581,6 +587,54 @@ class FossilDBSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHelpers
     assert(!reply.versions.contains(0))
     assert(reply.versions.contains(1))
     assert(reply.versions.contains(2))
+  }
+
+  "GetDatabaseInfo" should "report collections with data in memtables" in {
+    client.put(PutRequest(collectionA, aKey, Some(0), testData1))
+    client.put(PutRequest(collectionA, aKey, Some(1), testData2))
+    client.put(PutRequest(collectionA, aThirdKey, Some(0), testData1))
+    client.put(PutRequest(collectionA, aNotherKey, Some(5), testData1))
+    val reply = client.getDatabaseInfo(GetDatabaseInfoRequest())
+    assert(reply.success)
+    val info = reply.databaseInfo.get
+    assert(info.fossildbVersion.nonEmpty)
+    assert(info.rocksdbVersion.nonEmpty)
+    assert(info.diskTotalBytes > 0)
+    assert(!info.backupInProgress && !info.compactionInProgress && !info.writesStopped)
+    assert(info.collections.map(_.name) == Seq(collectionA, collectionB))
+    val a = info.collections.head
+    assert(a.columnFamily == collectionA)
+    assert(a.estimatedVersionCount == 4)
+    assert(a.memtableEntries == 4)
+    assert(a.memtableBytes > 0)
+    assert(a.sstFileCount == 0)
+    assert(a.levels.isEmpty)
+    assert(a.firstKey.contains(aKey))
+    assert(a.lastKey.contains(aThirdKey))
+    assert(a.blockCacheCapacityBytes.contains(ConfigDefaults.blockCacheSizeMB * 1000 * 1000))
+    val b = info.collections(1)
+    assert(b.estimatedVersionCount == 0)
+    assert(b.firstKey.isEmpty && b.lastKey.isEmpty)
+  }
+
+  it should "report SST files and their compression after compaction" in {
+    client.put(PutRequest(collectionA, aKey, Some(0), testData1))
+    client.put(PutRequest(collectionA, aKey, Some(1), testData2))
+    client.put(PutRequest(collectionA, aNotherKey, Some(0), testData3))
+    client.compactAllData(CompactAllDataRequest())
+    val a = client.getDatabaseInfo(GetDatabaseInfoRequest()).databaseInfo.get.collections.head
+    assert(a.estimatedVersionCount == 3)
+    assert(a.sstEntries == 3)
+    assert(a.sstDeletions == 0)
+    assert(a.memtableEntries == 0)
+    assert(a.sstFileCount == 1)
+    assert(a.totalSstFilesBytes > 0)
+    assert(a.rawValueBytes == 3 * testData1.size)
+    assert(a.levels.map(_.fileCount).sum == 1)
+    assert(a.levels.flatMap(_.compressions) == Seq("ZSTD"))
+    assert(a.oldestSstFileCreationTimeSeconds.isDefined)
+    assert(a.firstKey.contains(aKey))
+    assert(a.lastKey.contains(aNotherKey))
   }
 
 }
