@@ -216,5 +216,13 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
       assert(!FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = true))
       assert(FileByFileCompaction.needsRewrite(options, "NoCompression", isBottommost = true))
     }
+    // compression (default snappy) doesn't apply if compression_per_level is set
+    Using.resource(new ColumnFamilyOptions().setCompressionPerLevel(
+      java.util.Arrays.asList(CompressionType.NO_COMPRESSION, CompressionType.LZ4_COMPRESSION))) { options =>
+      assert(options.compressionType() == CompressionType.SNAPPY_COMPRESSION)
+      assert(FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = false))
+      assert(FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = true))
+      assert(!FileByFileCompaction.needsRewrite(options, "LZ4", isBottommost = false))
+    }
   }
 }

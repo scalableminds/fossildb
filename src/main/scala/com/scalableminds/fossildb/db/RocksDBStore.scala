@@ -158,7 +158,10 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
       try {
         if (closing.get()) throw new Exception("Compaction aborted because the database is closing")
         // close() cancels the running compaction and waits for this to return
-        compactRangeAllColumnFamilies()
+        try compactRangeAllColumnFamilies() catch {
+          case e: RocksDBException if closing.get() || Option(e.getStatus).map(_.getCode).contains(Status.Code.ShutdownInProgress) =>
+            throw new Exception("Compaction aborted because the database is closing", e)
+        }
       } finally {
         closeLock.readLock().unlock()
       }

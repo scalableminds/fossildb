@@ -289,7 +289,9 @@ object FileByFileCompaction {
     if (isBottommost && bottommost.isDefined)
       !compressionNames.get(bottommost.get).contains(fileCompression)
     else {
-      val configured = (options.compressionType() +: options.compressionPerLevel().asScala.toSeq) ++ bottommost
+      // RocksDB ignores compression if compression_per_level is set
+      val perLevel = options.compressionPerLevel().asScala.toSeq
+      val configured = (if (perLevel.nonEmpty) perLevel else Seq(options.compressionType())) ++ bottommost
       !configured.flatMap(compressionNames.get).contains(fileCompression)
     }
   }
