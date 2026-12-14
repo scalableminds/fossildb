@@ -33,12 +33,18 @@ case class ColumnFamily(collection: String, handle: ColumnFamilyHandle, options:
  * inclusive key ranges, the next one starts right after the end of the previous one (end + 0x00, the next larger
  * key), the first and last one are open, so together they cover all keys.
  *
- * @param closing   set once the database is closing, then no further chunks are compacted
- * @param closeLock held for reading while this uses the database, close() takes it for writing, so the database
- *                  isn't closed in between (calls on a closed RocksDB object crash the JVM)
+ * Before each chunk it compacts, this waits until automatic compactions have caught up, so that it doesn't push the
+ * database towards a write stall (see busyReason). While waiting, it logs the reason once a minute.
+ *
+ * @param columnFamilies    the column families to compact
+ * @param allColumnFamilies all column families of the database, whose backlog of automatic compactions to wait for
+ * @param closing           set once the database is closing, then no further chunks are compacted
+ * @param closeLock         held for reading while this uses the database, close() takes it for writing, so the
+ *                          database isn't closed in between (calls on a closed RocksDB object crash the JVM)
  */
-class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], chunkBytes: Long, subcompactions: Int,
-                        closing: AtomicBoolean, closeLock: ReadWriteLock) extends LazyLogging {
+class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], allColumnFamilies: Seq[ColumnFamily],
+                        chunkBytes: Long, subcompactions: Int, closing: AtomicBoolean, closeLock: ReadWriteLock,
+                        pollIntervalMillis: Long = 1000) extends LazyLogging {
 
   private case class FileInfo(level: Int, metaData: SstFileMetaData) {
     def name: String = baseName(metaData.fileName())
@@ -47,9 +53,10 @@ class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], chunkByt
     def largestKey: Array[Byte] = metaData.largestKey()
   }
 
-  // The result of one chunk
-  private case class Chunk(end: Option[Array[Byte]], bottommostFileCount: Int, bottommostBytes: Long,
-                           compacted: Boolean, description: String)
+  // A chunk from begin to end (None: up to the last key), and the files that keep it from being clean
+  private case class Chunk(begin: Option[Array[Byte]], end: Option[Array[Byte]], bottommostFileCount: Int,
+                           bottommostBytes: Long, dirty: Seq[(FileInfo, String)], bottommostLevel: Int,
+                           description: String)
 
   def run(): Unit = {
     val start = System.nanoTime()
@@ -70,14 +77,19 @@ class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], chunkByt
     var compactedCount = 0
     var done = false
     while (!done) {
+      val chunk = whileOpen(planChunk(cf, begin))
+      val waited = if (chunk.dirty.nonEmpty) waitForAutomaticCompactions() else 0L
       val chunkStart = System.nanoTime()
-      val chunk = whileOpen(compactChunk(cf, begin))
+      if (chunk.dirty.nonEmpty) whileOpen(compactChunk(cf, chunk))
       chunkCount += 1
-      if (chunk.compacted) compactedCount += 1
+      if (chunk.dirty.nonEmpty) compactedCount += 1
       processedBytes += chunk.bottommostBytes
       val elapsed = System.nanoTime() - start
       val remaining = if (processedBytes > 0) (elapsed.toDouble * math.max(0L, totalBytes - processedBytes) / processedBytes).toLong else 0L
-      val action = if (chunk.compacted) s"compacted in ${formatDuration(System.nanoTime() - chunkStart)}" else "skipped"
+      val action =
+        if (chunk.dirty.isEmpty) "skipped"
+        else s"compacted in ${formatDuration(System.nanoTime() - chunkStart)}" +
+          (if (waited > 0) s" after waiting ${formatDuration(waited)} for automatic compactions" else "")
       logger.info(s"${cf.collection}: chunk $chunkCount ${formatRange(begin, chunk.end)} (${chunk.bottommostFileCount} " +
         s"bottommost files, ${formatBytes(chunk.bottommostBytes)}) $action, ${chunk.description}. Progress: " +
         s"${formatBytes(processedBytes)}/${formatBytes(totalBytes)}" +
@@ -92,7 +104,7 @@ class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], chunkByt
       s"${formatDuration(System.nanoTime() - start)}")
   }
 
-  private def compactChunk(cf: ColumnFamily, begin: Option[Array[Byte]]): Chunk = {
+  private def planChunk(cf: ColumnFamily, begin: Option[Array[Byte]]): Chunk = {
     val files = levelFiles(cf)
     val bottommostLevel = files.map(_.level).maxOption.getOrElse(0)
     val bottommost = bottommostFiles(files)
@@ -108,28 +120,71 @@ class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], chunkByt
     val overlapping = files.filter(file =>
       begin.forall(compare(file.largestKey, _) >= 0) && end.forall(compare(file.smallestKey, _) <= 0))
     val dirty = dirtyFiles(cf, overlapping, bottommostLevel)
-    val chunk = Chunk(end, chunkFiles.size, chunkFiles.map(_.size).sum, compacted = dirty.nonEmpty, describe(dirty, overlapping.size))
-    if (dirty.nonEmpty) {
-      // A manual compaction compacts each level into the next one, and finally the bottommost level into itself.
-      // That last step is only needed if bottommost files themselves are dirty, the files that the level above
-      // compacts into the bottommost level are rewritten anyway.
-      val bottommostCompaction =
-        if (dirty.exists(_._1.level == bottommostLevel)) CompactRangeOptions.BottommostLevelCompaction.kForceOptimized
-        else CompactRangeOptions.BottommostLevelCompaction.kSkip
-      Using.resource(new CompactRangeOptions()
-        .setBottommostLevelCompaction(bottommostCompaction)
-        // Let automatic compactions run meanwhile, otherwise they wait for the whole chunk and level 0 piles up
-        .setExclusiveManualCompaction(false)
-        // Wait instead of compacting if that would stall writes (the default)
-        .setAllowWriteStall(false)
-        .setMaxSubcompactions(subcompactions)) { compactRangeOptions =>
-        try db.compactRange(cf.handle, begin.orNull, end.orNull, compactRangeOptions) catch {
-          case e: RocksDBException if closing.get() || Option(e.getStatus).map(_.getCode).contains(Status.Code.ShutdownInProgress) =>
-            throw new Exception("Compaction aborted because the database is closing", e)
-        }
+    Chunk(begin, end, chunkFiles.size, chunkFiles.map(_.size).sum, dirty, bottommostLevel, describe(dirty, overlapping.size))
+  }
+
+  // The files may have changed since planChunk (e.g. while waiting), but the key range stays valid
+  private def compactChunk(cf: ColumnFamily, chunk: Chunk): Unit = {
+    // A manual compaction compacts each level into the next one, and finally the bottommost level into itself.
+    // That last step is only needed if bottommost files themselves are dirty, the files that the level above
+    // compacts into the bottommost level are rewritten anyway.
+    val bottommostCompaction =
+      if (chunk.dirty.exists(_._1.level == chunk.bottommostLevel)) CompactRangeOptions.BottommostLevelCompaction.kForceOptimized
+      else CompactRangeOptions.BottommostLevelCompaction.kSkip
+    Using.resource(new CompactRangeOptions()
+      .setBottommostLevelCompaction(bottommostCompaction)
+      // Let automatic compactions run meanwhile, otherwise they wait for the whole chunk and level 0 piles up
+      .setExclusiveManualCompaction(false)
+      // Wait instead of compacting if that would stall writes (the default)
+      .setAllowWriteStall(false)
+      .setMaxSubcompactions(subcompactions)) { compactRangeOptions =>
+      try db.compactRange(cf.handle, chunk.begin.orNull, chunk.end.orNull, compactRangeOptions) catch {
+        case e: RocksDBException if closing.get() || Option(e.getStatus).map(_.getCode).contains(Status.Code.ShutdownInProgress) =>
+          throw new Exception("Compaction aborted because the database is closing", e)
       }
     }
-    chunk
+  }
+
+  // Returns how long it waited, in nanoseconds. Doesn't hold closeLock while sleeping, so close() isn't delayed.
+  private def waitForAutomaticCompactions(): Long = {
+    val start = System.nanoTime()
+    var lastLog: Option[Long] = None
+    var reason = whileOpen(busyReason())
+    while (reason.isDefined) {
+      if (lastLog.forall(System.nanoTime() - _ >= TimeUnit.MINUTES.toNanos(1))) {
+        val waitedSoFar = if (lastLog.isDefined) s", waited ${formatDuration(System.nanoTime() - start)} so far" else ""
+        logger.info(s"Waiting before the next chunk until automatic compactions catch up: ${reason.get}$waitedSoFar")
+        lastLog = Some(System.nanoTime())
+      }
+      Thread.sleep(pollIntervalMillis)
+      reason = whileOpen(busyReason())
+    }
+    if (lastLog.isDefined) System.nanoTime() - start else 0L
+  }
+
+  /**
+   * Why compacting a chunk now could push the database towards a write stall, if it could. RocksDB stalls writes
+   * when level 0 reaches level0_slowdown_writes_trigger files (20 by default) or the estimated bytes that automatic
+   * compactions still have to compact reach soft_pending_compaction_bytes_limit (64 GB by default), in any column
+   * family. A chunk's compaction takes compaction slots and, while it compacts level 0, keeps automatic compactions
+   * from compacting level 0. So wait while writes are already stalled, or either value is at half its limit.
+   */
+  private def busyReason(): Option[String] = {
+    lazy val delayedWriteRate = db.getLongProperty("rocksdb.actual-delayed-write-rate")
+    if (db.getLongProperty("rocksdb.is-write-stopped") > 0) Some("writes are stopped")
+    else if (delayedWriteRate > 0) Some(s"writes are slowed down to ${formatBytes(delayedWriteRate)}/s")
+    else allColumnFamilies.iterator.flatMap { cf =>
+      val level0Files = db.getProperty(cf.handle, "rocksdb.num-files-at-level0").toLong
+      val level0Limit = cf.options.level0SlowdownWritesTrigger()
+      val pendingBytes = db.getLongProperty(cf.handle, "rocksdb.estimate-pending-compaction-bytes")
+      val pendingLimit = cf.options.softPendingCompactionBytesLimit()
+      if (level0Limit > 0 && level0Files >= math.max(1, level0Limit / 2))
+        Some(s"${cf.collection} has $level0Files level-0 files, writes slow down at $level0Limit")
+      else if (pendingLimit > 0 && pendingBytes >= pendingLimit / 2)
+        Some(s"${cf.collection} has ${formatBytes(pendingBytes)} of pending compactions, writes slow down at " +
+          formatBytes(pendingLimit))
+      else None
+    }.nextOption()
   }
 
   // At least one file, then more until the chunk has chunkBytes

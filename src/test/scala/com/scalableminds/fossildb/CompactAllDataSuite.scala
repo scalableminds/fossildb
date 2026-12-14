@@ -204,4 +204,27 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
 
     withStoreManager(storeManager => assert(keysOf(storeManager, collectionA) == (0 until keyCount).map(key)))
   }
+
+  it should "wait while automatic compactions are behind, and stop waiting when the database is closed" in {
+    // Without automatic compactions, small memtables pile up as level-0 files, more than half of the slowdown limit
+    val optionsFile = new File(testTempDir, "options.ini")
+    writeToFile(optionsFile, "[Version]\n  rocksdb_version=11.8.1\n  options_file_version=1.1\n\n[DBOptions]\n\n" +
+      "[CFOptions \"default\"]\n  disable_auto_compactions=true\n  level0_slowdown_writes_trigger=4\n" +
+      "  write_buffer_size=65536\n\n")
+    val storeManager = new StoreManager(dataDir, backupDir, collections, Some(optionsFile.getPath),
+      ConfigDefaults.blockCacheSizeMB, compactionChunkBytes = chunkBytes)
+    val store = storeManager.getStore(collectionA)
+    val random = new Random(0)
+    (0 until 1000).foreach(i => store.put(key(i), 0, random.nextBytes(valueSize)))
+    store.withRawRocksIterator(it => (0 until 10).foreach(i => store.deleteMultipleVersions(it, key(i))))
+
+    val compaction = Future(storeManager.compactAllData())(using ExecutionContext.global)
+    Thread.sleep(3000)
+    assert(!compaction.isCompleted)
+    val closeStart = System.nanoTime()
+    storeManager.close
+    assert(System.nanoTime() - closeStart < 5.seconds.toNanos)
+    Await.ready(compaction, 1.minute)
+    assert(compaction.value.get.failed.toOption.exists(_.getMessage.contains("closing")))
+  }
 }

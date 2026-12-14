@@ -172,7 +172,8 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     val subcompactions = math.max(1, compactionSlots / 2)
     logger.info(s"Compacting all data of ${columnFamiliesToCompact.map(_.collection).mkString(", ")}, with up to " +
       s"$subcompactions subcompactions")
-    new ChunkedCompaction(db, columnFamiliesToCompact, compactionChunkBytes, subcompactions, closing, closeLock).run()
+    new ChunkedCompaction(db, columnFamiliesToCompact, columnFamilies.map(columnFamilyByCollection), compactionChunkBytes,
+      subcompactions, closing, closeLock).run()
   }
 
   // Compacts everything into the bottommost level in one go. It takes compaction slots for a long time, so
