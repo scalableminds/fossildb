@@ -3,7 +3,7 @@ package com.scalableminds.fossildb
 import java.io.File
 import java.nio.file.{Files, Paths}
 import com.scalableminds.fossildb.db.{RocksDBStore, StoreManager, VersionedKey}
-import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompressionType, ConfigOptions, DBOptions, Env, Options, RocksDB, SstFileReader, TableProperties}
+import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompactionOptions, CompressionType, ConfigOptions, DBOptions, Env, FlushOptions, Options, RocksDB, SstFileReader, TableProperties}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.flatspec.AnyFlatSpec
 
@@ -186,5 +186,77 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     }
   }
 
+  // Number of files per level of collectionA's column family, opened read-only (which never moves files)
+  private def levelFileCounts(): Seq[Int] =
+    Using.Manager { use =>
+      val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: columnFamilies.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, use(new ColumnFamilyOptions())))
+      val handles = new java.util.ArrayList[ColumnFamilyHandle]
+      val db = use(RocksDB.openReadOnly(use(new DBOptions()), dataDir.toString, descriptors.asJava, handles))
+      handles.asScala.foreach(use(_))
+      db.getColumnFamilyMetaData(handles.get(1)).levels().asScala.toSeq.map(_.files().size)
+    }.get
+
+  // disable_auto_compactions of each column family in the latest OPTIONS file RocksDB wrote
+  private def autoCompactionsDisabledInLatestOptionsFile(): Map[String, Boolean] = {
+    val latest = Using.resource(Files.list(dataDir))(_.iterator().asScala.filter(_.getFileName.toString.startsWith("OPTIONS-")).toList)
+      .maxBy(_.getFileName.toString.stripPrefix("OPTIONS-").toLong)
+    val section = """\[CFOptions "([^"]+)"\]""".r
+    var current: Option[String] = None
+    Files.readAllLines(latest).asScala.flatMap { line =>
+      section.findFirstMatchIn(line.trim).foreach(m => current = Some(m.group(1)))
+      if (line.trim.startsWith("[") && section.findFirstMatchIn(line.trim).isEmpty) current = None
+      current.flatMap(name => line.trim.split("=", 2) match {
+        case Array("disable_auto_compactions", value) => Some(name -> value.toBoolean)
+        case _ => None
+      })
+    }.toMap
+  }
+
+  "Opening the database" should "not move files down into empty levels" in {
+    // A file in L3 above empty levels L4 and L5, as normal compactions leave them with little data
+    RocksDB.loadLibrary()
+    dataDir.toFile.mkdirs()
+    Using.Manager { use =>
+      val columnOptions = use(new ColumnFamilyOptions().setDisableAutoCompactions(true))
+      val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: columnFamilies.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, columnOptions))
+      val handles = new java.util.ArrayList[ColumnFamilyHandle]
+      val db = use(RocksDB.open(use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)), dataDir.toString, descriptors.asJava, handles))
+      handles.asScala.foreach(use(_))
+      val handle = handles.get(1)
+      val flushOptions = use(new FlushOptions().setWaitForFlush(true))
+      (0 until 100).foreach(i => db.put(handle, VersionedKey(s"key$i", 0).toString.getBytes, compressibleValue))
+      db.flush(flushOptions, handle)
+      db.compactRange(handle)
+      (0 until 100).foreach(i => db.put(handle, VersionedKey(s"key$i", 1).toString.getBytes, compressibleValue))
+      db.flush(flushOptions, handle)
+      val level0File = db.getColumnFamilyMetaData(handle).levels().get(0).files().get(0).fileName()
+      db.compactFiles(use(new CompactionOptions()), handle, java.util.List.of(dataDir.toAbsolutePath.toString + level0File), 3, 0, null)
+    }.get
+    assert(levelFileCounts() == Seq(0, 0, 0, 1, 0, 0, 1))
+
+    val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
+    val store = storeManager.getStore(collectionA)
+    assert(store.withRawRocksIterator(it => store.get(it, "key5", None)).map(_.version).contains(1))
+    storeManager.close
+
+    // Automatic compactions may compact the file down (in this small database, L6 is the base level), but that
+    // respects how much it overlaps
+    val logs = Using.resource(Files.list(dataDir))(_.iterator().asScala.filter(_.getFileName.toString.startsWith("LOG")).toList)
+    assert(logs.nonEmpty && logs.forall(log => !new String(Files.readAllBytes(log)).contains("Trivially move files down")))
+  }
+
+  it should "enable auto compactions after opening" in {
+    new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB).close
+    assert(autoCompactionsDisabledInLatestOptionsFile() == Map("default" -> false, collectionA -> false, collectionB -> false))
+  }
+
+  it should "keep auto compactions disabled where the config file disables them" in {
+    // The "default" options also apply to collectionB, which the file doesn't list
+    val file = new File(testTempDir, "testConfig.ini")
+    writeToFile(file, "[Version]\n  rocksdb_version=11.8.1\n  options_file_version=1.1\n\n[DBOptions]\n\n" +
+      "[CFOptions \"default\"]\n  disable_auto_compactions=true\n\n[CFOptions \"collectionA\"]\n\n")
+    new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB).close
+    assert(autoCompactionsDisabledInLatestOptionsFile() == Map("default" -> true, collectionA -> false, collectionB -> true))
+  }
 
 }
