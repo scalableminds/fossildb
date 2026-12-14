@@ -179,7 +179,7 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     val metaData = db.getColumnFamilyMetaData(handle)
     val levels = metaData.levels.asScala.toList.filter(_.files.size > 0).map { level =>
       val compressions = level.files.asScala.flatMap(file =>
-        tableProperties.get(Paths.get(file.fileName).getFileName.toString)).map(_.getCompressionName).distinct.sorted
+        tableProperties.get(Paths.get(file.fileName).getFileName.toString)).map(RocksDBStore.compressionName).distinct.sorted
       LevelInfo(level.level, level.files.size, level.size, compressions.toList)
     }
     val allProperties = tableProperties.values
@@ -349,6 +349,23 @@ object RocksDBStore {
   def scanKeysOnly(rocksIt: RocksIterator, key: String, prefix: Option[String]): RocksDBKeyIterator = {
     rocksIt.seek(encodeKey(key))
     new RocksDBKeyIterator(rocksIt, prefix)
+  }
+
+  // Names as RocksDB < 10 wrote them, indexed by CompressionType id
+  private val compressionNames = Map(
+    0x0 -> "NoCompression", 0x1 -> "Snappy", 0x2 -> "Zlib", 0x3 -> "BZip2",
+    0x4 -> "LZ4", 0x5 -> "LZ4HC", 0x6 -> "Xpress", 0x7 -> "ZSTD")
+
+  // RocksDB 10+ writes compression names as "<compression manager>;<hex type ids>;", e.g. "BuiltinV2;07;" for zstd
+  // or "BuiltinV2;;" without compression. Older files store plain names like "Snappy", which are kept as they are.
+  def compressionName(properties: TableProperties): String = {
+    val name = properties.getCompressionName
+    name.split(";", -1) match {
+      case Array(_, ids, "") if ids.length % 2 == 0 && ids.forall(Character.digit(_, 16) >= 0) =>
+        if (ids.isEmpty) "NoCompression"
+        else ids.grouped(2).map(id => Integer.parseInt(id, 16)).map(id => compressionNames.getOrElse(id, name)).distinct.mkString("+")
+      case _ => name
+    }
   }
 
 }
