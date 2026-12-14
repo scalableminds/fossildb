@@ -61,8 +61,9 @@ It works through the key range in chunks, each about 10 GB of the bottommost lev
 hold in that range. Each chunk is a separate manual compaction, so it needs free disk space for about one chunk at a
 time, and automatic compactions keep running meanwhile. Before each chunk, it waits until automatic compactions
 have caught up (writes aren't stalled, and level 0 and the pending compactions are below half of the limits at which
-RocksDB slows down writes), so it doesn't cause write stalls, and logs why it waits once a minute. Writes continue,
-but the heavy disk I/O slows down reads and writes, and on large databases it runs for hours.
+RocksDB slows down writes), so it doesn't cause write stalls, and logs why it waits once a minute. If they haven't
+caught up after 10 minutes, it compacts the chunk anyway. Column families with `disable_auto_compactions` don't count
+here. Writes continue, but the heavy disk I/O slows down reads and writes, and on large databases it runs for hours.
 
 Chunks whose files are all clean are skipped: no deletion markers, and the current compression (or none, if the
 data didn't compress). So calling it again after it was interrupted (e.g. by a restart) continues where it stopped,
