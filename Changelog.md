@@ -12,7 +12,7 @@
 - New SST files use lz4 compression, and zstd for the bottommost level, instead of snappy for all levels. Existing snappy files stay readable, but are only converted when a compaction rewrites them, which may never happen for old data. Run `CompactAllData` to convert all files at once. See [Compression](README.md#compression). [#66](https://github.com/scalableminds/fossildb/pull/66)
 
 ## Fixed
-- Opening the database no longer moves files from upper LSM levels down into empty levels. RocksDB does this on every open with `level_compaction_dynamic_level_bytes` (the default), without regard to overlap, so a moved file could later make a single compaction rewrite a whole collection. FossilDB now opens column families with auto compactions disabled, which skips these moves, and enables them right after (unless the options file disables them).
+- Opening the database no longer moves files from upper LSM levels down into empty levels. RocksDB does this on every open with `level_compaction_dynamic_level_bytes` (the default), without regard to overlap, so a moved file could later make a single compaction rewrite a whole collection. FossilDB now opens column families with auto compactions disabled, which skips these moves, and enables them right after (unless the options file disables them). [#85](https://github.com/scalableminds/fossildb/pull/85)
 
 ## Breaking Changes
 

@@ -198,8 +198,13 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
 
   // disable_auto_compactions of each column family in the latest OPTIONS file RocksDB wrote
   private def autoCompactionsDisabledInLatestOptionsFile(): Map[String, Boolean] = {
-    val latest = Using.resource(Files.list(dataDir))(_.iterator().asScala.filter(_.getFileName.toString.startsWith("OPTIONS-")).toList)
-      .maxBy(_.getFileName.toString.stripPrefix("OPTIONS-").toLong)
+    val optionsFileName = """OPTIONS-(\d+)""".r
+    val latest = Using.resource(Files.list(dataDir))(_.iterator().asScala.toList)
+      .flatMap(path => path.getFileName.toString match {
+        case optionsFileName(number) => Some(path -> number.toLong)
+        case _ => None
+      })
+      .maxBy(_._2)._1
     val section = """\[CFOptions "([^"]+)"\]""".r
     var current: Option[String] = None
     Files.readAllLines(latest).asScala.flatMap { line =>
