@@ -1,6 +1,6 @@
 package com.scalableminds.fossildb
 
-import com.scalableminds.fossildb.db.{ColumnFamily, FileByFileCompaction, StoreManager, VersionedKey}
+import com.scalableminds.fossildb.db.{ColumnFamily, FileByFileCompaction, RocksDBStore, StoreManager, VersionedKey}
 import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompactionOptions, CompressionType, DBOptions, FlushOptions, RocksDB}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.flatspec.AnyFlatSpec
@@ -56,7 +56,7 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
   private def sstFiles(db: RocksDB, handles: Seq[ColumnFamilyHandle]): Seq[SstFile] =
     collections.zip(handles).flatMap { case (collection, handle) =>
       val compressionByFile = db.getPropertiesOfAllTables(handle).asScala.map { case (path, properties) =>
-        Paths.get(path).getFileName.toString -> properties.getCompressionName
+        Paths.get(path).getFileName.toString -> RocksDBStore.compressionName(properties)
       }
       db.getColumnFamilyMetaData(handle).levels().asScala.toSeq.flatMap { level =>
         level.files().asScala.map { file =>
@@ -216,10 +216,9 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
       assert(!FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = true))
       assert(FileByFileCompaction.needsRewrite(options, "NoCompression", isBottommost = true))
     }
-    // compression (default snappy) doesn't apply if compression_per_level is set
-    Using.resource(new ColumnFamilyOptions().setCompressionPerLevel(
+    // compression doesn't apply if compression_per_level is set
+    Using.resource(new ColumnFamilyOptions().setCompressionType(CompressionType.SNAPPY_COMPRESSION).setCompressionPerLevel(
       java.util.Arrays.asList(CompressionType.NO_COMPRESSION, CompressionType.LZ4_COMPRESSION))) { options =>
-      assert(options.compressionType() == CompressionType.SNAPPY_COMPRESSION)
       assert(FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = false))
       assert(FileByFileCompaction.needsRewrite(options, "Snappy", isBottommost = true))
       assert(!FileByFileCompaction.needsRewrite(options, "LZ4", isBottommost = false))

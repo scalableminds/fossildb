@@ -74,7 +74,7 @@ class FileByFileCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], threa
       val levels = db.getColumnFamilyMetaData(cf.handle).levels().asScala.filter(!_.files().isEmpty).toSeq
       val bottommostLevel = levels.map(_.level()).maxOption.getOrElse(0)
       val compressionByFile = db.getPropertiesOfAllTables(cf.handle).asScala.map { case (path, properties) =>
-        baseName(path) -> properties.getCompressionName
+        baseName(path) -> RocksDBStore.compressionName(properties)
       }
       for {
         level <- levels if level.level() > 0

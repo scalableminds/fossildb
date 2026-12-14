@@ -2,7 +2,7 @@ package com.scalableminds.fossildb
 
 import java.io.File
 import java.nio.file.{Files, Paths}
-import com.scalableminds.fossildb.db.{StoreManager, VersionedKey}
+import com.scalableminds.fossildb.db.{RocksDBStore, StoreManager, VersionedKey}
 import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompressionType, ConfigOptions, DBOptions, Env, Options, RocksDB, SstFileReader, TableProperties}
 import org.scalatest.BeforeAndAfterEach
 import org.scalatest.flatspec.AnyFlatSpec
@@ -33,6 +33,9 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     deleteRecursively(new File(testTempDir))
   }
 
+
+  // RocksDB stores blocks uncompressed if compression does not pay off, and then reports no compression for the file
+  private val compressibleValue = ("some compressible value " * 100).getBytes
 
   private def sstFileProperties(): Seq[TableProperties] =
     Using.resource(Files.list(dataDir))(_.iterator().asScala.filter(_.toString.endsWith(".sst")).toList).map { path =>
@@ -85,20 +88,20 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
       val handles = new java.util.ArrayList[ColumnFamilyHandle]
       val db = use(RocksDB.open(use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)), dataDir.toString, descriptors.asJava, handles))
       handles.asScala.foreach(use(_))
-      db.put(handles.get(1), VersionedKey("aKey", 0).toString.getBytes, Array[Byte](1))
+      db.put(handles.get(1), VersionedKey("aKey", 0).toString.getBytes, compressibleValue)
       db.compactRange(handles.get(1))
     }.get
-    assert(sstFileProperties().map(_.getCompressionName) == Seq("NoCompression"))
+    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("NoCompression"))
 
     val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
     try {
       storeManager.compactAllData()
       val store = storeManager.getStore(collectionA)
-      assert(store.withRawRocksIterator(it => store.get(it, "aKey", None)).exists(_.value.sameElements(Array[Byte](1))))
+      assert(store.withRawRocksIterator(it => store.get(it, "aKey", None)).exists(_.value.sameElements(compressibleValue)))
     } finally {
       storeManager.close
     }
-    val compressionNames = sstFileProperties().map(_.getCompressionName)
+    val compressionNames = sstFileProperties().map(RocksDBStore.compressionName)
     assert(compressionNames.nonEmpty && compressionNames.forall(_ != "NoCompression"))
   }
 
@@ -112,6 +115,47 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     val cfOptions = cfListRef.find(cf => new String(cf.getName) == collectionA).get.getOptions
     assert(cfOptions.compressionType() == CompressionType.LZ4_COMPRESSION)
     assert(cfOptions.bottommostCompressionType() == CompressionType.ZSTD_COMPRESSION)
+  }
+
+  it should "convert snappy files to zstd" in {
+    // Write snappy files (the RocksDB default before 11)
+    RocksDB.loadLibrary()
+    dataDir.toFile.mkdirs()
+    Using.Manager { use =>
+      val columnOptions = use(new ColumnFamilyOptions().setCompressionType(CompressionType.SNAPPY_COMPRESSION))
+      val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: columnFamilies.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, columnOptions))
+      val handles = new java.util.ArrayList[ColumnFamilyHandle]
+      val db = use(RocksDB.open(use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)), dataDir.toString, descriptors.asJava, handles))
+      handles.asScala.foreach(use(_))
+      db.put(handles.get(1), VersionedKey("aKey", 0).toString.getBytes, compressibleValue)
+      db.compactRange(handles.get(1))
+    }.get
+    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("Snappy"))
+
+    val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
+    try {
+      storeManager.compactAllData()
+      val store = storeManager.getStore(collectionA)
+      assert(store.withRawRocksIterator(it => store.get(it, "aKey", None)).exists(_.value.sameElements(compressibleValue)))
+    } finally {
+      storeManager.close
+    }
+    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("ZSTD"))
+  }
+
+  it should "fail if specified config file does not exist" in {
+    assertThrows[Exception] {
+      new StoreManager(dataDir, backupDir, columnFamilies, Some("nonExistingPath.ini"), ConfigDefaults.blockCacheSizeMB)
+    }
+  }
+
+  it should "fail if specified config file is invalid" in {
+    val file = new File(testTempDir, "testConfig.ini")
+    writeToFile(file, "[Version]\n  rocksdb_version=5.11.3\n  options_file_version=1.1\n\n[DBOptions]\n  stats_dump_period_sec=700")
+
+    assertThrows[Exception] {
+      new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB)
+    }
   }
 
   private def maxBackgroundJobsInOptionsFile(): Int =
@@ -139,47 +183,5 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB, maxBackgroundJobs = Some(5)).close
     assert(maxBackgroundJobsInOptionsFile() == 5)
   }
-
-  it should "convert snappy files to zstd" in {
-    // Write files with the RocksDB default compression (snappy)
-    RocksDB.loadLibrary()
-    dataDir.toFile.mkdirs()
-    Using.Manager { use =>
-      val columnOptions = use(new ColumnFamilyOptions())
-      val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: columnFamilies.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, columnOptions))
-      val handles = new java.util.ArrayList[ColumnFamilyHandle]
-      val db = use(RocksDB.open(use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)), dataDir.toString, descriptors.asJava, handles))
-      handles.asScala.foreach(use(_))
-      db.put(handles.get(1), VersionedKey("aKey", 0).toString.getBytes, Array[Byte](1))
-      db.compactRange(handles.get(1))
-    }.get
-    assert(sstFileProperties().map(_.getCompressionName) == Seq("Snappy"))
-
-    val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
-    try {
-      storeManager.compactAllData()
-      val store = storeManager.getStore(collectionA)
-      assert(store.withRawRocksIterator(it => store.get(it, "aKey", None)).exists(_.value.sameElements(Array[Byte](1))))
-    } finally {
-      storeManager.close
-    }
-    assert(sstFileProperties().map(_.getCompressionName) == Seq("ZSTD"))
-  }
-
-  it should "fail if specified config file does not exist" in {
-    assertThrows[Exception] {
-      new StoreManager(dataDir, backupDir, columnFamilies, Some("nonExistingPath.ini"), ConfigDefaults.blockCacheSizeMB)
-    }
-  }
-
-  it should "fail if specified config file is invalid" in {
-    val file = new File(testTempDir, "testConfig.ini")
-    writeToFile(file, "[Version]\n  rocksdb_version=5.11.3\n  options_file_version=1.1\n\n[DBOptions]\n  stats_dump_period_sec=700")
-
-    assertThrows[Exception] {
-      new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB)
-    }
-  }
-
 
 }
