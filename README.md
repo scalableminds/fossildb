@@ -24,6 +24,8 @@ For further options, see `help`:
   -r, --rocksOptionsFile <filepath>
                            rocksdb options file. Default: None
   --blockCacheSizeMB <MB>  size of the block cache shared by all column families, in MB (10^6 bytes). Has no effect if --rocksOptionsFile is set, then the table options from that file apply. Default: 512
+  --maxBackgroundJobs <num>
+                           maximum number of concurrent background compactions and flushes (rocksdb max_background_jobs). Overrides the value from --rocksOptionsFile. Default: the value from --rocksOptionsFile if set, else 8
 ```
 
 ## RocksDB Options File
@@ -47,8 +49,26 @@ This applies to column families that are not configured via `--rocksOptionsFile`
 Older FossilDB versions used snappy for all levels. When opening such a database, the existing snappy files
 stay readable and new files use lz4/zstd, so the database contains a mix of both. Old files are only converted
 when a compaction rewrites them, which may never happen for data that isn't written anymore.
-To convert all files at once, call `CompactAllData`. It rewrites the whole database, so it causes heavy
-disk I/O for a while and needs free disk space for the rewritten files. The database stays available meanwhile.
+To convert all files at once, call [`CompactAllData`](#compactalldata).
+
+## CompactAllData
+`CompactAllData` compacts all data of all collections, or of the collection given in the request, into the
+bottommost level. This drops deleted entries together with their deletion markers, which frees their space and
+speeds up reads that would otherwise skip them, and rewrites old files with the current options, e.g. converts
+snappy files to lz4/zstd. The call returns when it is done, the progress is logged.
+
+It works through the key range in chunks, each about 10 GB of the bottommost level plus whatever the upper levels
+hold in that range. Each chunk is a separate manual compaction, so it needs free disk space for about one chunk at a
+time, and automatic compactions keep running meanwhile. Writes continue, but the heavy disk I/O slows down reads and
+writes, and on large databases it runs for hours.
+
+Chunks whose files are all clean are skipped: no deletion markers, and the current compression (or none, if the
+data didn't compress). So calling it again after it was interrupted (e.g. by a restart) continues where it stopped,
+and on a clean database it returns quickly. Entries that a second put of the same key and version overwrote are not
+detected, they stay until normal compaction picks up their files.
+
+After deleting many entries (e.g. with `DeleteMultipleVersions` or `DeleteAllByPrefix`), call `CompactAllData` to
+free their space. Until then, the deleted entries and their deletion markers stay on disk.
 
 ## API
 FossilDB can be used via its [gRPC API](src/main/protobuf/fossildbapi.proto).

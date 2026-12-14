@@ -6,6 +6,9 @@ import org.rocksdb._
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.util
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import scala.annotation.nowarn
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.{BufferHasAsJava, ListHasAsScala, MapHasAsScala, SeqHasAsJava}
 import scala.language.postfixOps
@@ -32,8 +35,14 @@ case class CollectionInfo(name: String, columnFamily: String, estimatedVersionCo
 
 case class LevelInfo(level: Int, fileCount: Long, sizeBytes: Long, compressions: List[String])
 
+/**
+ * @param maxBackgroundJobs    RocksDB's max_background_jobs. If None, the value from the options file applies, or
+ *                             RocksDBManager.defaultMaxBackgroundJobs without an options file.
+ * @param compactionChunkBytes how much of the bottommost level compactAllData compacts at once
+ */
 class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePathOpt: Option[String],
-                     blockCacheSizeMB: Long) extends AutoCloseable with LazyLogging {
+                     blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None,
+                     compactionChunkBytes: Long = RocksDBManager.defaultCompactionChunkBytes) extends AutoCloseable with LazyLogging {
 
   RocksDB.loadLibrary()
 
@@ -58,7 +67,11 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
   private val options = new DBOptions()
   private val cfListRef: mutable.Buffer[ColumnFamilyDescriptor] = mutable.Buffer()
 
-  private val (db: RocksDB, columnFamilyHandles) = try {
+  // Set once close() starts. compactAllData holds closeLock for reading while it uses the DB, close() waits for it.
+  private val closing = new AtomicBoolean(false)
+  private val closeLock = new ReentrantReadWriteLock()
+
+  private val (db: RocksDB, columnFamilyHandles, columnFamilyByCollection) = try {
     optionsFilePathOpt.foreach { optionsFilePath =>
       try {
         Using.resource(new ConfigOptions()) { configOptions =>
@@ -71,6 +84,15 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
       }
     }
     options.setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
+    // RocksDB runs one compaction at a time while compactions keep up. Once they fall behind (level 0 reaches
+    // its speed-up threshold, 8 files with the default options, or too many bytes are pending), it runs up to
+    // max_background_jobs - max_background_jobs / 4 compactions in parallel. RocksDB's default of 2 jobs leaves
+    // only one compaction slot even then, so a long compaction (e.g. of the bottommost level, or a chunk of
+    // CompactAllData) blocks all others, level 0 piles up and RocksDB stalls writes. More slots don't cost anything
+    // while compactions keep up.
+    maxBackgroundJobs.orElse(if (optionsFilePathOpt.isEmpty) Some(RocksDBManager.defaultMaxBackgroundJobs) else None)
+      .foreach(options.setMaxBackgroundJobs)
+    logger.info(s"Using max_background_jobs=${options.maxBackgroundJobs()}")
     val defaultColumnFamilyOptions: ColumnFamilyOptions = cfListRef.find(_.getName sameElements RocksDB.DEFAULT_COLUMN_FAMILY).map(_.getOptions).getOrElse(columnOptions)
     val newColumnFamilyDescriptors = (columnFamilies.map(_.getBytes) :+ RocksDB.DEFAULT_COLUMN_FAMILY).diff(cfListRef.toList.map(_.getName)).map(new ColumnFamilyDescriptor(_, defaultColumnFamilyOptions))
     val columnFamilyDescriptors = cfListRef.toList ::: newColumnFamilyDescriptors
@@ -85,13 +107,24 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     // column families first, then all configured ones (the diff above compares Array[Byte] by reference, so it
     // removes nothing). With an options file, collections therefore don't use the column family of the same name.
     // Existing databases rely on this mapping, so it must not change. See README.md#rocksdb-options-file.
-    (db, columnFamilies.zip(columnFamilyHandles.asScala).toMap)
+    val columnFamiliesOfCollections = columnFamilies.zip(columnFamilyDescriptors.zip(columnFamilyHandles.asScala)).map {
+      case (collection, (descriptor, handle)) => collection -> ColumnFamily(collection, handle, descriptor.getOptions)
+    }.toMap
+    (db, columnFamiliesOfCollections.view.mapValues(_.handle).toMap, columnFamiliesOfCollections)
   } catch {
     case e: Throwable =>
       // close() is unreachable if the constructor fails, so release the options here
       closeOptions()
       throw e
   }
+
+  // Number of compactions RocksDB runs at most at the same time once compactions fall behind (GetBGJobLimits in
+  // RocksDB). While they keep up, it schedules only one at a time. Read once here, as close() frees the native options.
+  @nowarn("cat=deprecation")
+  private val compactionSlots: Int =
+    if (options.maxBackgroundCompactions() == -1 && options.maxBackgroundFlushes() == -1)
+      math.max(1, options.maxBackgroundJobs() - math.max(1, options.maxBackgroundJobs() / 4))
+    else math.max(1, options.maxBackgroundCompactions())
 
   def getStoreForColumnFamily(columnFamily: String): Option[RocksDBStore] = {
     columnFamilyHandles.get(columnFamily).map(new RocksDBStore(db, _))
@@ -124,12 +157,26 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
       Using.resource(BackupEngine.open(Env.getDefault, backupEngineOptions))(block)
     }
 
-  def compactAllData(): Unit = {
-    logger.info("Compacting all data")
-    compactAllColumnFamilies()
-    logger.info("All data has been compacted to last level containing data")
+  /**
+   * Compacts all data of the collection, or of all collections, into the bottommost level, in chunks of about
+   * compactionChunkBytes, skipping chunks that are already clean (see ChunkedCompaction). This rewrites files with
+   * the current options (e.g. compression) and drops deleted entries.
+   */
+  def compactAllData(collection: Option[String] = None): Unit = {
+    val columnFamiliesToCompact = collection match {
+      case Some(name) => Seq(columnFamilyByCollection.getOrElse(name, throw new NoSuchElementException(s"No collection $name")))
+      case None => columnFamilies.map(columnFamilyByCollection)
+    }
+    // Subcompactions split a chunk's compactions into parallel parts. Each uses a compaction slot that is free at
+    // its start, so leave about half of them to automatic compactions.
+    val subcompactions = math.max(1, compactionSlots / 2)
+    logger.info(s"Compacting all data of ${columnFamiliesToCompact.map(_.collection).mkString(", ")}, with up to " +
+      s"$subcompactions subcompactions")
+    new ChunkedCompaction(db, columnFamiliesToCompact, compactionChunkBytes, subcompactions, closing, closeLock).run()
   }
 
+  // Compacts everything into the bottommost level in one go. It takes compaction slots for a long time, so
+  // automatic compactions fall behind and writes may stall meanwhile. Only for databases that nothing else uses.
   private def compactAllColumnFamilies(): Unit =
     // A manual compaction skips the bottommost level by default. Forcing it rewrites all files with the
     // current options (e.g. compression), and drops deleted and overwritten entries there.
@@ -140,7 +187,8 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
   def exportToNewDB(newDataDir: Path, newOptionsFilePathOpt: Option[String]): Unit = {
     logger.info(s"Exporting to new DB at ${newDataDir.toString} with options file $newOptionsFilePathOpt")
-    Using.resource(new RocksDBManager(newDataDir, columnFamilies, newOptionsFilePathOpt, blockCacheSizeMB)) { newManager =>
+    Using.resource(new RocksDBManager(newDataDir, columnFamilies, newOptionsFilePathOpt, blockCacheSizeMB, maxBackgroundJobs,
+      compactionChunkBytes)) { newManager =>
       newManager.columnFamilyHandles.foreach { case (name, handle) =>
         val store = getStoreForColumnFamily(name).get
         store.withRawRocksIterator { rocksIt =>
@@ -148,6 +196,7 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
           dataIterator.foreach(el => newManager.db.put(handle, RocksDBStore.encodeKey(el.key), el.value))
         }
       }
+      // Nothing else uses the new database, so a single full compaction is fine
       logger.info("Writing data completed. Start compaction")
       newManager.compactAllColumnFamilies()
       logger.info("Compaction finished")
@@ -241,9 +290,19 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
   override def close(): Unit = {
     logger.info("Closing RocksDB handle")
-    // Closing is idempotent, so this is safe to call again, e.g. after restoreFromBackup
-    db.close()
-    closeOptions()
+    if (closing.compareAndSet(false, true)) {
+      // Aborts running compactions, including a chunk of compactAllData
+      db.cancelAllBackgroundWork(false)
+    }
+    // Wait until compactAllData doesn't use the DB anymore
+    closeLock.writeLock().lock()
+    try {
+      // Closing is idempotent, so this is safe to call again, e.g. after restoreFromBackup
+      db.close()
+      closeOptions()
+    } finally {
+      closeLock.writeLock().unlock()
+    }
   }
 
   private def closeOptions(): Unit = {
@@ -251,6 +310,12 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     options.close()
     blockCache.close()
   }
+}
+
+object RocksDBManager {
+  val defaultMaxBackgroundJobs: Int = 8
+  // About 10 files with the target file size of 1 GiB
+  val defaultCompactionChunkBytes: Long = 10L * 1024 * 1024 * 1024
 }
 
 class RocksDBKeyIterator(it: RocksIterator, prefix: Option[String]) extends Iterator[String] with LazyLogging {

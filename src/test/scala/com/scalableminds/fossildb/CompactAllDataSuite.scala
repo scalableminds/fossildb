@@ -1,0 +1,207 @@
+package com.scalableminds.fossildb
+
+import com.scalableminds.fossildb.db.{ChunkedCompaction, RocksDBStore, StoreManager, VersionedKey}
+import org.rocksdb.{ColumnFamilyDescriptor, ColumnFamilyHandle, ColumnFamilyOptions, CompactRangeOptions, CompressionType, DBOptions, RocksDB}
+import org.scalatest.BeforeAndAfterEach
+import org.scalatest.flatspec.AnyFlatSpec
+
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Paths
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.jdk.CollectionConverters.{ListHasAsScala, MapHasAsScala, SeqHasAsJava}
+import scala.util.{Random, Using}
+
+class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHelpers {
+
+  private val testTempDir = "testDataCompactAllData"
+  private val dataDir = Paths.get(testTempDir, "data")
+  private val backupDir = Paths.get(testTempDir, "backup")
+
+  private val collectionA = "collectionA"
+  private val collectionB = "collectionB"
+  private val collections = List(collectionA, collectionB)
+
+  private val keyCount = 3000
+  private val valueSize = 1000
+  // Small files, so that the test data spreads over many of them (about 45 per collection), and small chunks
+  private val targetFileSize = 64L * 1024
+  private val chunkBytes = 300L * 1000
+
+  private case class SstFile(collection: String, level: Int, name: String, smallestKey: String, largestKey: String,
+                             compression: String, entries: Long, deletions: Long)
+
+  override def beforeEach(): Unit = {
+    deleteRecursively(new File(testTempDir))
+    new File(testTempDir).mkdir()
+  }
+
+  override def afterEach(): Unit = {
+    deleteRecursively(new File(testTempDir))
+  }
+
+  private def key(i: Int): String = f"key$i%05d"
+
+  private def withRawDB[T](compression: CompressionType, readOnly: Boolean = false)(block: (RocksDB, Seq[ColumnFamilyHandle]) => T): T = {
+    RocksDB.loadLibrary()
+    dataDir.toFile.mkdirs()
+    Using.Manager { use =>
+      val columnOptions = use(new ColumnFamilyOptions().setCompressionType(compression).setTargetFileSizeBase(targetFileSize))
+      if (compression == CompressionType.LZ4_COMPRESSION) columnOptions.setBottommostCompressionType(CompressionType.ZSTD_COMPRESSION)
+      val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: collections.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, columnOptions))
+      val handles = new java.util.ArrayList[ColumnFamilyHandle]
+      val options = use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true))
+      val db = use(
+        if (readOnly) RocksDB.openReadOnly(options, dataDir.toString, descriptors.asJava, handles)
+        else RocksDB.open(options, dataDir.toString, descriptors.asJava, handles))
+      handles.asScala.foreach(use(_))
+      block(db, handles.asScala.toSeq.tail)
+    }.get
+  }
+
+  // Writes keyCount keys with one version each to both collections, all in the bottommost level
+  private def writeTestData(compression: CompressionType): Unit =
+    withRawDB(compression) { (db, handles) =>
+      val random = new Random(0)
+      handles.foreach { handle =>
+        (0 until keyCount).foreach { i =>
+          db.put(handle, VersionedKey(key(i), 0).toString.getBytes, random.nextBytes(valueSize))
+        }
+        Using.resource(new CompactRangeOptions().setBottommostLevelCompaction(CompactRangeOptions.BottommostLevelCompaction.kForce)) { options =>
+          db.compactRange(handle, null, null, options)
+        }
+      }
+    }
+
+  private def sstFiles(): Seq[SstFile] =
+    withRawDB(CompressionType.LZ4_COMPRESSION, readOnly = true) { (db, handles) =>
+      collections.zip(handles).flatMap { case (collection, handle) =>
+        val properties = db.getPropertiesOfAllTables(handle).asScala.map { case (path, p) => Paths.get(path).getFileName.toString -> p }
+        db.getColumnFamilyMetaData(handle).levels().asScala.toSeq.flatMap { level =>
+          level.files().asScala.map { file =>
+            val name = Paths.get(file.fileName()).getFileName.toString
+            val p = properties(name)
+            SstFile(collection, level.level(), name, new String(file.smallestKey(), StandardCharsets.UTF_8),
+              new String(file.largestKey(), StandardCharsets.UTF_8), RocksDBStore.compressionName(p), p.getNumEntries,
+              p.getNumDeletions)
+          }
+        }
+      }
+    }
+
+  private def withStoreManager[T](block: StoreManager => T): T = {
+    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB,
+      compactionChunkBytes = chunkBytes)
+    try block(storeManager) finally storeManager.close
+  }
+
+  private def keysOf(storeManager: StoreManager, collection: String): Seq[String] = {
+    val store = storeManager.getStore(collection)
+    store.withRawRocksIterator(it => store.listKeys(it, None, None, None)).toSeq
+  }
+
+  "needsRewrite" should "accept no compression, and the bottommost compression only in the bottommost level" in {
+    Using.resource(new ColumnFamilyOptions().setCompressionType(CompressionType.LZ4_COMPRESSION)
+      .setBottommostCompressionType(CompressionType.ZSTD_COMPRESSION)) { options =>
+      assert(!ChunkedCompaction.needsRewrite(options, "ZSTD", isBottommost = true))
+      assert(!ChunkedCompaction.needsRewrite(options, "NoCompression", isBottommost = true))
+      assert(!ChunkedCompaction.needsRewrite(options, "NoCompression+ZSTD", isBottommost = true))
+      assert(ChunkedCompaction.needsRewrite(options, "LZ4", isBottommost = true))
+      assert(ChunkedCompaction.needsRewrite(options, "Snappy+ZSTD", isBottommost = true))
+      assert(!ChunkedCompaction.needsRewrite(options, "LZ4", isBottommost = false))
+      assert(!ChunkedCompaction.needsRewrite(options, "ZSTD", isBottommost = false))
+      assert(ChunkedCompaction.needsRewrite(options, "Snappy", isBottommost = false))
+    }
+    // Without a bottommost compression, the bottommost level uses the normal one
+    Using.resource(new ColumnFamilyOptions().setCompressionType(CompressionType.SNAPPY_COMPRESSION)) { options =>
+      assert(!ChunkedCompaction.needsRewrite(options, "Snappy", isBottommost = true))
+      assert(ChunkedCompaction.needsRewrite(options, "ZSTD", isBottommost = true))
+    }
+    // compression doesn't apply if compression_per_level is set
+    Using.resource(new ColumnFamilyOptions().setCompressionType(CompressionType.SNAPPY_COMPRESSION).setCompressionPerLevel(
+      java.util.Arrays.asList(CompressionType.NO_COMPRESSION, CompressionType.LZ4_COMPRESSION))) { options =>
+      assert(ChunkedCompaction.needsRewrite(options, "Snappy", isBottommost = false))
+      assert(!ChunkedCompaction.needsRewrite(options, "LZ4", isBottommost = true))
+    }
+  }
+
+  "CompactAllData" should "skip chunks that are already clean" in {
+    writeTestData(CompressionType.LZ4_COMPRESSION)
+    val before = sstFiles()
+    assert(before.count(_.collection == collectionA) > 20)
+    // Random values don't compress, so some files report no compression
+    assert(before.forall(file => file.level == before.map(_.level).max && file.deletions == 0))
+    assert(before.map(_.compression).toSet == Set("ZSTD", "NoCompression"))
+
+    withStoreManager(_.compactAllData())
+
+    assert(sstFiles() == before)
+  }
+
+  it should "compact only the chunks with deletions, and drop the deleted entries" in {
+    writeTestData(CompressionType.LZ4_COMPRESSION)
+    val before = sstFiles()
+    val deletedKeys = (1500 until 1510).map(key)
+
+    withStoreManager { storeManager =>
+      val store = storeManager.getStore(collectionA)
+      store.withRawRocksIterator(it => deletedKeys.foreach(store.deleteMultipleVersions(it, _)))
+      storeManager.compactAllData()
+      assert(keysOf(storeManager, collectionA) == (0 until keyCount).map(key).diff(deletedKeys))
+    }
+
+    val after = sstFiles()
+    assert(after.forall(_.deletions == 0))
+    assert(after.filter(_.collection == collectionA).map(_.entries).sum == keyCount - deletedKeys.size)
+    // The files with the deleted keys were rewritten, but most others are unchanged
+    val filesWithDeletedKeys = before.filter(file => file.collection == collectionA &&
+      deletedKeys.exists(k => file.smallestKey <= VersionedKey(k, 0).toString && VersionedKey(k, 0).toString <= file.largestKey))
+    assert(filesWithDeletedKeys.nonEmpty && filesWithDeletedKeys.forall(file => !after.exists(_.name == file.name)))
+    val unchangedA = before.filter(file => file.collection == collectionA && after.contains(file))
+    assert(unchangedA.size > before.count(_.collection == collectionA) / 2)
+    // collectionB has no deletions
+    assert(after.filter(_.collection == collectionB) == before.filter(_.collection == collectionB))
+  }
+
+  it should "convert outdated compression in all chunks" in {
+    writeTestData(CompressionType.SNAPPY_COMPRESSION)
+    assert(sstFiles().count(_.compression == "Snappy") > 40)
+
+    withStoreManager { storeManager =>
+      storeManager.compactAllData()
+      assert(keysOf(storeManager, collectionB) == (0 until keyCount).map(key))
+    }
+
+    val after = sstFiles()
+    assert(after.forall(file => Set("ZSTD", "NoCompression").contains(file.compression)))
+    assert(after.filter(_.collection == collectionA).map(_.entries).sum == keyCount)
+  }
+
+  it should "compact only the given collection" in {
+    writeTestData(CompressionType.SNAPPY_COMPRESSION)
+
+    withStoreManager { storeManager =>
+      storeManager.compactAllData(Some(collectionB))
+      assertThrows[NoSuchElementException](storeManager.compactAllData(Some("unknownCollection")))
+    }
+
+    val after = sstFiles()
+    assert(after.filter(_.collection == collectionA).forall(file => Set("Snappy", "NoCompression").contains(file.compression)))
+    assert(after.filter(_.collection == collectionB).forall(file => Set("ZSTD", "NoCompression").contains(file.compression)))
+  }
+
+  it should "stop without crashing when the database is closed meanwhile" in {
+    writeTestData(CompressionType.SNAPPY_COMPRESSION)
+    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB,
+      compactionChunkBytes = chunkBytes)
+    val compaction = Future(storeManager.compactAllData())(using ExecutionContext.global)
+    Thread.sleep(20)
+    storeManager.close
+    // Depending on the timing, the compaction finished before, or was aborted
+    Await.ready(compaction, 1.minute)
+    compaction.value.get.failed.foreach(e => assert(e.getMessage.contains("closing")))
+
+    withStoreManager(storeManager => assert(keysOf(storeManager, collectionA) == (0 until keyCount).map(key)))
+  }
+}

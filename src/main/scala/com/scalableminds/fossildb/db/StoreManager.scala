@@ -8,7 +8,8 @@ case class DatabaseInfo(dataDir: String, backupDir: String, rocksOptionsFile: Op
                         rocksDBInfo: RocksDBInfo)
 
 class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String], rocksdbOptionsFile: Option[String],
-                   blockCacheSizeMB: Long) {
+                   blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None,
+                   compactionChunkBytes: Long = RocksDBManager.defaultCompactionChunkBytes) {
 
   private var rocksDBManager: Option[RocksDBManager] = None
   private var stores: Option[Map[String, VersionedKeyValueStore]] = None
@@ -17,7 +18,8 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
 
   private def reInitialize(): Unit = {
     rocksDBManager.foreach(_.close())
-    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile, blockCacheSizeMB))
+    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile, blockCacheSizeMB, maxBackgroundJobs,
+      compactionChunkBytes))
     stores = Some(columnFamilies.map { cf =>
       val store: VersionedKeyValueStore = new VersionedKeyValueStore(rocksDBManager.get.getStoreForColumnFamily(cf).get)
       cf -> store
@@ -72,12 +74,12 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
     }
   }
 
-  def compactAllData(): Unit = {
+  def compactAllData(collection: Option[String] = None): Unit = {
     failDuringBackup()
     failDuringRestore()
     if (compactionInProgress.compareAndSet(false, true)) {
       try {
-        rocksDBManager.get.compactAllData()
+        rocksDBManager.get.compactAllData(collection)
       } finally {
         compactionInProgress.set(false)
       }

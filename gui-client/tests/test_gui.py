@@ -781,6 +781,32 @@ def test_backup_and_export(window, monkeypatch):
     assert window._backup_action.isEnabled()
 
 
+def test_compact(window, monkeypatch):
+    from fossildb_gui import main_window
+
+    fake, window = window
+    window._writes_action.setChecked(True)
+    monkeypatch.setattr(window, "confirm_write", lambda *args, **kwargs: True)
+    chosen = []
+
+    def exec_dialog(dialog):
+        chosen.append([dialog._collection.itemText(i) for i in range(dialog._collection.count())])
+        dialog._collection.setCurrentIndex(dialog._collection.count() - 1)
+        return main_window.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(main_window._CompactDialog, "exec", exec_dialog)
+    window._compact()
+    wait_until(lambda: fake.compactions and not window._running)
+    if fake.legacy:
+        # Older servers can't list their collections, and would ignore a single one
+        assert chosen == [] and fake.compactions == [None]
+        assert window.statusBar().currentMessage() == "Compaction of all collections finished"
+    else:
+        assert chosen == [["All collections", "collectionA", "collectionB"]]
+        assert fake.compactions == ["collectionB"]
+        assert window.statusBar().currentMessage() == "Compaction of collection collectionB finished"
+
+
 def test_guess_button(window, tmp_path):
     from test_schemas import OTHER, PROTO
 

@@ -43,7 +43,8 @@ def test_deletes(current_server):
     connection.delete_all_by_prefix("collectionA", "a")
     assert connection.list_keys("collectionA", 10) == []
     connection.compact_all_data()
-    assert fake.compactions == 1
+    connection.compact_all_data("collectionB")
+    assert fake.compactions == [None, "collectionB"]
     connection.close()
 
 

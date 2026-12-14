@@ -72,7 +72,7 @@ COLUMNS = [
         lambda c: stats.ratio(c) or 0,
         stats.compression,
         "Compression ratio (uncompressed size / size on disk) and compression types of the data files. "
-        "CompactAllData converts old files to the current compression.",
+        "Compact All Data converts old files to the current compression.",
         False,
     ),
     _Column(
@@ -322,6 +322,11 @@ class OverviewWidget(QWidget):
         )
         layout.addLayout(row)
         return box
+
+    @property
+    def info(self):
+        """The DatabaseInfoProto shown, or None for servers that can't report it."""
+        return self._info
 
     def set_info(self, info) -> None:
         """Shows the DatabaseInfoProto, or the manual collection entry if info is None."""
