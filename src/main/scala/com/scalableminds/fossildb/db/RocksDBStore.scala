@@ -35,10 +35,6 @@ case class CollectionInfo(name: String, columnFamily: String, estimatedVersionCo
 
 case class LevelInfo(level: Int, fileCount: Long, sizeBytes: Long, compressions: List[String])
 
-/**
- * @param maxBackgroundJobs RocksDB's max_background_jobs. If None, the value from the options file applies, or
- *                          RocksDBManager.defaultMaxBackgroundJobs without an options file.
- */
 class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePathOpt: Option[String],
                      blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None) extends AutoCloseable with LazyLogging {
 
@@ -82,15 +78,8 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
       }
     }
     options.setCreateIfMissing(true).setCreateMissingColumnFamilies(true)
-    // RocksDB runs one compaction at a time while compactions keep up. Once they fall behind (level 0 reaches
-    // its speed-up threshold, 8 files with the default options, or too many bytes are pending), it runs up to
-    // max_background_jobs - max_background_jobs / 4 compactions in parallel. RocksDB's default of 2 jobs leaves
-    // only one compaction slot even then, so a long compaction (e.g. of the bottommost level, or a chunk of
-    // CompactAllData) blocks all others, level 0 piles up and RocksDB stalls writes. More slots don't cost anything
-    // while compactions keep up.
     maxBackgroundJobs.orElse(if (optionsFilePathOpt.isEmpty) Some(RocksDBManager.defaultMaxBackgroundJobs) else None)
       .foreach(options.setMaxBackgroundJobs)
-    logger.info(s"Using max_background_jobs=${options.maxBackgroundJobs()}")
     val defaultColumnFamilyOptions: ColumnFamilyOptions = cfListRef.find(_.getName sameElements RocksDB.DEFAULT_COLUMN_FAMILY).map(_.getOptions).getOrElse(columnOptions)
     val newColumnFamilyDescriptors = (columnFamilies.map(_.getBytes) :+ RocksDB.DEFAULT_COLUMN_FAMILY).diff(cfListRef.toList.map(_.getName)).map(new ColumnFamilyDescriptor(_, defaultColumnFamilyOptions))
     val columnFamilyDescriptors = cfListRef.toList ::: newColumnFamilyDescriptors
@@ -117,7 +106,7 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
   }
 
   // Number of compactions RocksDB runs at most at the same time once compactions fall behind (GetBGJobLimits in
-  // RocksDB). While they keep up, it schedules only one at a time. Read once here, as close() frees the native options.
+  // RocksDB). While they keep up, it schedules only one at a time.
   @nowarn("cat=deprecation")
   private val compactionSlots: Int =
     if (options.maxBackgroundCompactions() == -1 && options.maxBackgroundFlushes() == -1)
@@ -167,12 +156,11 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     }
     // Subcompactions split a chunk's compactions into parallel parts. Each uses a compaction slot that is free at
     // its start, so leave about half of them to automatic compactions.
-    val subcompactions = math.max(1, compactionSlots / 2)
+    val maxSubcompactions = math.max(1, compactionSlots / 2)
     logger.info(s"Compacting all data of ${columnFamiliesToCompact.map(_.collection).mkString(", ")}, with up to " +
-      s"$subcompactions subcompactions")
+      s"$maxSubcompactions subcompactions")
     new ChunkedCompaction(db, columnFamiliesToCompact, columnFamilies.map(columnFamilyByCollection),
-      ChunkedCompaction.defaultChunkBytes,
-      subcompactions, closing, closeLock).run()
+      ChunkedCompaction.defaultChunkBytes, maxSubcompactions, closing, closeLock).run()
   }
 
   // Compacts everything into the bottommost level in one go. It takes compaction slots for a long time, so
