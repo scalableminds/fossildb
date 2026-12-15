@@ -11,9 +11,6 @@
 ## Changed
 - New SST files use lz4 compression, and zstd for the bottommost level, instead of snappy for all levels. Existing snappy files stay readable, but are only converted when a compaction rewrites them, which may never happen for old data. Run `CompactAllData` to convert all files at once. See [Compression](README.md#compression). [#66](https://github.com/scalableminds/fossildb/pull/66)
 
-## Fixed
-- Opening the database no longer moves files from upper LSM levels down into empty levels. RocksDB does this on every open with `level_compaction_dynamic_level_bytes` (the default), without regard to overlap, so a moved file could later make a single compaction rewrite a whole collection. FossilDB now opens column families with auto compactions disabled, which skips these moves, and enables them right after (unless the options file disables them). [#85](https://github.com/scalableminds/fossildb/pull/85)
-
 ## Breaking Changes
 
  - The `GetMultipleKeys` call now takes a `startAfterKey` instead of a `key` for pagination. The returned list will only start *after* this key. [#38](https://github.com/scalableminds/fossildb/pull/38)
@@ -29,3 +26,5 @@
  - `PutMultipleVersions`, `PutMultipleKeysWithMultipleVersions`, `DeleteMultipleVersions` and `DeleteAllByPrefix` are now atomic: if the request fails, nothing is written.
  - Fixed a bug where the pagination for `GetMultipleKeys` could lead to an endless loop if some keys are prefixes of others. [#38](https://github.com/scalableminds/fossildb/pull/38)
  - Empty entries are now removed in the response of `GetMultipleKeysByListWithMultipleVersions`. Those could previously occur if no versions matched the requested range. [#51](https://github.com/scalableminds/fossildb/pull/51)
+ - Fixed a bug where restarting could cause a state that later starts huge individual compactions. This is prevented by configuring rocksdb to not move files from upper LSM levels down into empty levels without overlap check on startup. [#85](https://github.com/scalableminds/fossildb/pull/85)
+
