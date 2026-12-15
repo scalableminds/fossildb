@@ -8,8 +8,7 @@ case class DatabaseInfo(dataDir: String, backupDir: String, rocksOptionsFile: Op
                         rocksDBInfo: RocksDBInfo)
 
 class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String], rocksdbOptionsFile: Option[String],
-                   blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None,
-                   compactionChunkBytes: Long = RocksDBManager.defaultCompactionChunkBytes) {
+                   blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None) {
 
   private var rocksDBManager: Option[RocksDBManager] = None
   private var stores: Option[Map[String, VersionedKeyValueStore]] = None
@@ -18,8 +17,7 @@ class StoreManager(dataDir: Path, backupDir: Path, columnFamilies: List[String],
 
   private def reInitialize(): Unit = {
     rocksDBManager.foreach(_.close())
-    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile, blockCacheSizeMB, maxBackgroundJobs,
-      compactionChunkBytes))
+    rocksDBManager = Some(new RocksDBManager(dataDir, columnFamilies, rocksdbOptionsFile, blockCacheSizeMB, maxBackgroundJobs))
     stores = Some(columnFamilies.map { cf =>
       val store: VersionedKeyValueStore = new VersionedKeyValueStore(rocksDBManager.get.getStoreForColumnFamily(cf).get)
       cf -> store

@@ -323,6 +323,9 @@ class ChunkedCompaction(db: RocksDB, columnFamilies: Seq[ColumnFamily], allColum
 
 object ChunkedCompaction {
 
+  // About 10 files with the target file size of 1 GiB
+  val defaultChunkBytes: Long = 10L * 1024 * 1024 * 1024
+
   val defaultMaxWaitMillis: Long = TimeUnit.MINUTES.toMillis(10)
 
   // As written to the table properties of SST files, see RocksDBStore.compressionName

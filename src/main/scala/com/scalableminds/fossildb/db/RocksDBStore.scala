@@ -36,13 +36,11 @@ case class CollectionInfo(name: String, columnFamily: String, estimatedVersionCo
 case class LevelInfo(level: Int, fileCount: Long, sizeBytes: Long, compressions: List[String])
 
 /**
- * @param maxBackgroundJobs    RocksDB's max_background_jobs. If None, the value from the options file applies, or
- *                             RocksDBManager.defaultMaxBackgroundJobs without an options file.
- * @param compactionChunkBytes how much of the bottommost level compactAllData compacts at once
+ * @param maxBackgroundJobs RocksDB's max_background_jobs. If None, the value from the options file applies, or
+ *                          RocksDBManager.defaultMaxBackgroundJobs without an options file.
  */
 class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePathOpt: Option[String],
-                     blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None,
-                     compactionChunkBytes: Long = RocksDBManager.defaultCompactionChunkBytes) extends AutoCloseable with LazyLogging {
+                     blockCacheSizeMB: Long, maxBackgroundJobs: Option[Int] = None) extends AutoCloseable with LazyLogging {
 
   RocksDB.loadLibrary()
 
@@ -159,7 +157,7 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
   /**
    * Compacts all data of the collection, or of all collections, into the bottommost level, in chunks of about
-   * compactionChunkBytes, skipping chunks that are already clean (see ChunkedCompaction). This rewrites files with
+   * ChunkedCompaction.defaultChunkBytes, skipping chunks that are already clean (see ChunkedCompaction). This rewrites files with
    * the current options (e.g. compression) and drops deleted entries.
    */
   def compactAllData(collection: Option[String] = None): Unit = {
@@ -172,7 +170,8 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     val subcompactions = math.max(1, compactionSlots / 2)
     logger.info(s"Compacting all data of ${columnFamiliesToCompact.map(_.collection).mkString(", ")}, with up to " +
       s"$subcompactions subcompactions")
-    new ChunkedCompaction(db, columnFamiliesToCompact, columnFamilies.map(columnFamilyByCollection), compactionChunkBytes,
+    new ChunkedCompaction(db, columnFamiliesToCompact, columnFamilies.map(columnFamilyByCollection),
+      ChunkedCompaction.defaultChunkBytes,
       subcompactions, closing, closeLock).run()
   }
 
@@ -188,8 +187,7 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
   def exportToNewDB(newDataDir: Path, newOptionsFilePathOpt: Option[String]): Unit = {
     logger.info(s"Exporting to new DB at ${newDataDir.toString} with options file $newOptionsFilePathOpt")
-    Using.resource(new RocksDBManager(newDataDir, columnFamilies, newOptionsFilePathOpt, blockCacheSizeMB, maxBackgroundJobs,
-      compactionChunkBytes)) { newManager =>
+    Using.resource(new RocksDBManager(newDataDir, columnFamilies, newOptionsFilePathOpt, blockCacheSizeMB, maxBackgroundJobs)) { newManager =>
       newManager.columnFamilyHandles.foreach { case (name, handle) =>
         val store = getStoreForColumnFamily(name).get
         store.withRawRocksIterator { rocksIt =>
@@ -315,8 +313,6 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
 object RocksDBManager {
   val defaultMaxBackgroundJobs: Int = 8
-  // About 10 files with the target file size of 1 GiB
-  val defaultCompactionChunkBytes: Long = 10L * 1024 * 1024 * 1024
 }
 
 class RocksDBKeyIterator(it: RocksIterator, prefix: Option[String]) extends Iterator[String] with LazyLogging {

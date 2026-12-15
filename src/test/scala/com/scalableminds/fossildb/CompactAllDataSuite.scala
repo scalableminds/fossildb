@@ -27,7 +27,9 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
 
   private val keyCount = 3000
   private val valueSize = 1000
-  // Small files, so that the test data spreads over many of them (about 45 per collection), and small chunks
+  // Small files, so that the test data spreads over many of them (about 45 per collection). Tests through
+  // StoreManager use the default chunk size, so each collection is one chunk. Tests that need several chunks use
+  // ChunkedCompaction directly, with small chunks.
   private val targetFileSize = 64L * 1024
   private val chunkBytes = 300L * 1000
 
@@ -93,8 +95,7 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
     }
 
   private def withStoreManager[T](block: StoreManager => T): T = {
-    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB,
-      compactionChunkBytes = chunkBytes)
+    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB)
     try block(storeManager) finally storeManager.close
   }
 
@@ -146,12 +147,11 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
     val before = sstFiles()
     val deletedKeys = (1500 until 1510).map(key)
 
-    withStoreManager { storeManager =>
-      val store = storeManager.getStore(collectionA)
-      store.withRawRocksIterator(it => deletedKeys.foreach(store.deleteMultipleVersions(it, _)))
-      storeManager.compactAllData()
-      assert(keysOf(storeManager, collectionA) == (0 until keyCount).map(key).diff(deletedKeys))
+    withChunkedCompaction(currentOptions) { (db, columnFamilies, run) =>
+      deletedKeys.foreach(k => db.delete(columnFamilies.head.handle, VersionedKey(k, 0).toString.getBytes))
+      run()
     }
+    withStoreManager(storeManager => assert(keysOf(storeManager, collectionA) == (0 until keyCount).map(key).diff(deletedKeys)))
 
     val after = sstFiles()
     assert(after.forall(_.deletions == 0))
@@ -170,10 +170,8 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
     writeTestData(CompressionType.SNAPPY_COMPRESSION)
     assert(sstFiles().count(_.compression == "Snappy") > 40)
 
-    withStoreManager { storeManager =>
-      storeManager.compactAllData()
-      assert(keysOf(storeManager, collectionB) == (0 until keyCount).map(key))
-    }
+    withChunkedCompaction(currentOptions)((_, _, run) => run())
+    withStoreManager(storeManager => assert(keysOf(storeManager, collectionB) == (0 until keyCount).map(key)))
 
     val after = sstFiles()
     assert(after.forall(file => Set("ZSTD", "NoCompression").contains(file.compression)))
@@ -195,8 +193,7 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
 
   it should "stop without crashing when the database is closed meanwhile" in {
     writeTestData(CompressionType.SNAPPY_COMPRESSION)
-    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB,
-      compactionChunkBytes = chunkBytes)
+    val storeManager = new StoreManager(dataDir, backupDir, collections, None, ConfigDefaults.blockCacheSizeMB)
     val compaction = Future(storeManager.compactAllData())(using ExecutionContext.global)
     Thread.sleep(20)
     storeManager.close
@@ -215,7 +212,7 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
       "[CFOptions \"default\"]\n  level0_file_num_compaction_trigger=20\n  level0_slowdown_writes_trigger=20\n" +
       "  write_buffer_size=65536\n\n")
     val storeManager = new StoreManager(dataDir, backupDir, collections, Some(optionsFile.getPath),
-      ConfigDefaults.blockCacheSizeMB, compactionChunkBytes = chunkBytes)
+      ConfigDefaults.blockCacheSizeMB)
     val store = storeManager.getStore(collectionA)
     val random = new Random(0)
     (0 until 1000).foreach(i => store.put(key(i), 0, random.nextBytes(valueSize)))
@@ -231,7 +228,11 @@ class CompactAllDataSuite extends AnyFlatSpec with BeforeAndAfterEach with TestH
     assert(compaction.value.get.failed.toOption.exists(_.getMessage.contains("closing")))
   }
 
-  // A database with the given options for all column families, used directly by ChunkedCompaction
+  // The compression StoreManager uses without an options file
+  private def currentOptions(options: ColumnFamilyOptions): ColumnFamilyOptions =
+    options.setCompressionType(CompressionType.LZ4_COMPRESSION).setBottommostCompressionType(CompressionType.ZSTD_COMPRESSION)
+
+  // A database with the given options for all column families, used directly by ChunkedCompaction, with small chunks
   private def withChunkedCompaction[T](configure: ColumnFamilyOptions => ColumnFamilyOptions, maxWaitMillis: Long = 60000)
                                       (block: (RocksDB, Seq[ColumnFamily], () => Unit) => T): T = {
     RocksDB.loadLibrary()
