@@ -277,9 +277,15 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
 
   override def close(): Unit = {
     logger.info("Closing RocksDB handle")
-    if (closing.compareAndSet(false, true)) {
-      // Aborts running compactions, including a chunk of compactAllData
-      db.cancelAllBackgroundWork(false)
+    // Under the read lock, so that a concurrent close() can't close the DB during the cancel
+    closeLock.readLock().lock()
+    try {
+      if (closing.compareAndSet(false, true)) {
+        // Aborts running compactions, including a chunk of compactAllData
+        db.cancelAllBackgroundWork(false)
+      }
+    } finally {
+      closeLock.readLock().unlock()
     }
     // Wait until compactAllData doesn't use the DB anymore
     closeLock.writeLock().lock()
