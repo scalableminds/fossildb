@@ -55,7 +55,8 @@ when a compaction rewrites them, which may never happen for data that isn't writ
 To convert all files at once, call [`CompactAllData`](#compactalldata).
 
 ## CompactAllData
-`CompactAllData` compacts all data of all collections, or of the collection given in the request, into the
-bottommost level. This drops deleted entries together with their deletion markers, which frees their space and
+`CompactAllData` compacts the data of all collections, or of the collection given in the request. It rewrites
+the key ranges that contain deletions or files with outdated compression into the bottommost level, and leaves
+clean key ranges where they are, so some files may stay in upper levels. This drops deleted entries together with their deletion markers, which frees their space and
 speeds up reads that would otherwise skip them, and rewrites old files with the current options, e.g. converts
 snappy files to lz4/zstd. The call returns when it is done, the progress is logged.

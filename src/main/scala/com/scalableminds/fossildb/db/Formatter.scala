@@ -41,8 +41,10 @@ object Formatter {
     if (millisAbs < 1000) {
       s"$sign${millisAbs}ms"
     } else if (millisAbs < minuteRoundingThresholdMillisForRenderingMillis) { // up to 2 decimals for < 60s
-      val wholeSeconds = Math.floor(millisAbs.toDouble / 1000).toLong
-      val centis = Math.round(millisAbs.toDouble / 10) % 100
+      // Round once, so that e.g. 1995ms carries over into the seconds: 2s
+      val totalCentis = Math.round(millisAbs.toDouble / 10)
+      val wholeSeconds = totalCentis / 100
+      val centis = totalCentis % 100
       if (centis == 0) f"$sign${wholeSeconds}s"
       else if (centis % 10 == 0) f"$sign$wholeSeconds.${centis / 10}s"
       else f"$sign$wholeSeconds.$centis%02ds"

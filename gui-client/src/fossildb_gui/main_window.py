@@ -333,7 +333,7 @@ class MainWindow(QMainWindow):
             f"Compact the data of {target}? This removes deleted entries and converts old files to the current "
             "compression. It works through the data in chunks and skips those that are already clean, so writes "
             "continue meanwhile.\n\nIt causes heavy disk load and can take hours on large databases. "
-            "Backups and restores are not possible while it runs.\n\nNote that older fossildb versions will compact"
+            "Restoring from a backup is not possible while it runs.\n\nNote that older fossildb versions will compact "
             "all collections even when just one is selected here.",
         ):
             self._run_operation(
