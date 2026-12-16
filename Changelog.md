@@ -28,3 +28,5 @@
  - `PutMultipleVersions`, `PutMultipleKeysWithMultipleVersions`, `DeleteMultipleVersions` and `DeleteAllByPrefix` are now atomic: if the request fails, nothing is written.
  - Fixed a bug where the pagination for `GetMultipleKeys` could lead to an endless loop if some keys are prefixes of others. [#38](https://github.com/scalableminds/fossildb/pull/38)
  - Empty entries are now removed in the response of `GetMultipleKeysByListWithMultipleVersions`. Those could previously occur if no versions matched the requested range. [#51](https://github.com/scalableminds/fossildb/pull/51)
+ - Fixed a bug where restarting could cause a state that later starts huge individual compactions. This is prevented by configuring rocksdb to not move files from upper LSM levels down into empty levels without overlap check on startup. [#85](https://github.com/scalableminds/fossildb/pull/85)
+

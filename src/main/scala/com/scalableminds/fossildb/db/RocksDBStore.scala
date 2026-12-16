@@ -83,13 +83,39 @@ class RocksDBManager(dataDir: Path, columnFamilies: List[String], optionsFilePat
     val defaultColumnFamilyOptions: ColumnFamilyOptions = cfListRef.find(_.getName sameElements RocksDB.DEFAULT_COLUMN_FAMILY).map(_.getOptions).getOrElse(columnOptions)
     val newColumnFamilyDescriptors = (columnFamilies.map(_.getBytes) :+ RocksDB.DEFAULT_COLUMN_FAMILY).diff(cfListRef.toList.map(_.getName)).map(new ColumnFamilyDescriptor(_, defaultColumnFamilyOptions))
     val columnFamilyDescriptors = cfListRef.toList ::: newColumnFamilyDescriptors
+
+    // With level_compaction_dynamic_level_bytes (the default), opening the DB moves files from upper levels down into
+    // empty levels below them, without regard to how much of the next level they overlap. This is meant for
+    // migrating to that option, but FossilDB often has empty levels between the base level and the bottommost level,
+    // so it happens on most restarts. A moved file can overlap all of the bottommost level, and compacting it later
+    // (e.g. when its ttl expires) rewrites the whole column family. Normal compactions avoid such files. RocksDB
+    // skips these moves for column families whose auto compactions are disabled, so open with them disabled and
+    // enable them right after. Column families that have them disabled in the options file stay disabled.
+    // Several descriptors may share one options object, so read all values before changing any.
+    val autoCompactionsWanted = columnFamilyDescriptors.map(!_.getOptions.disableAutoCompactions())
+    columnFamilyDescriptors.foreach(_.getOptions.setDisableAutoCompactions(true))
     logger.info("Opening RocksDB at " + dataDir.toAbsolutePath)
     val columnFamilyHandles = new util.ArrayList[ColumnFamilyHandle]
-    val db = RocksDB.open(
-      options,
-      dataDir.toAbsolutePath.toString,
-      columnFamilyDescriptors.asJava,
-      columnFamilyHandles)
+    val db = try { RocksDB.open(
+        options,
+        dataDir.toAbsolutePath.toString,
+        columnFamilyDescriptors.asJava,
+        columnFamilyHandles)
+    } finally {
+      // The options objects stay referenced (e.g. by the descriptors), so restore their values
+      columnFamilyDescriptors.zip(autoCompactionsWanted).foreach { case (descriptor, wanted) =>
+        descriptor.getOptions.setDisableAutoCompactions(!wanted)
+      }
+    }
+    try {
+      db.enableAutoCompaction(columnFamilyHandles.asScala.zip(autoCompactionsWanted).collect { case (handle, true) => handle }.asJava)
+    } catch {
+      case e: Throwable =>
+        // Without auto compactions, level 0 would pile up until writes stop, so don't run like that
+        columnFamilyHandles.asScala.foreach(_.close())
+        db.close()
+        throw new Exception("Failed to enable auto compactions after opening RocksDB", e)
+    }
     // Collections are mapped to handles by position, and handles come back in descriptor order: options file
     // column families first, then all configured ones (the diff above compares Array[Byte] by reference, so it
     // removes nothing). With an options file, collections therefore don't use the column family of the same name.
