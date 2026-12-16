@@ -209,7 +209,9 @@ message RestoreFromBackupReply {
     optional string errorMessage = 2;
 }
 
-message CompactAllDataRequest {}
+message CompactAllDataRequest {
+    optional string collection = 1; // Only compact this collection. Default: all collections
+}
 
 message CompactAllDataReply {
     required bool success = 1;
@@ -316,10 +318,7 @@ service FossilDB {
     rpc ListVersions (ListVersionsRequest) returns (ListVersionsReply) {}
     rpc Backup (BackupRequest) returns (BackupReply) {}
     rpc RestoreFromBackup (RestoreFromBackupRequest) returns (RestoreFromBackupReply) {}
-    // Rewrites all data files with the current options, dropping deleted and overwritten entries.
-    // This also converts files written with other compression types (e.g. snappy) to lz4/zstd.
     rpc CompactAllData (CompactAllDataRequest) returns (CompactAllDataReply) {}
     rpc ExportDB (ExportDBRequest) returns (ExportDBReply) {}
-    // Returns information about the database and its collections, read from metadata without scanning data
     rpc GetDatabaseInfo (GetDatabaseInfoRequest) returns (GetDatabaseInfoReply) {}
 }

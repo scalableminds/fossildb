@@ -168,9 +168,13 @@ class Connection:
             request.optionsFile = options_file
         self._call("ExportDB", request, None)
 
-    def compact_all_data(self) -> None:
-        # Rewrites the whole database, which can take hours
-        self._call("CompactAllData", pb.CompactAllDataRequest(), None)
+    def compact_all_data(self, collection: str | None = None) -> None:
+        """Compacts all collections, or only the given one. Older servers ignore the collection and compact all."""
+        # Rewrites the data chunk by chunk, which can take hours
+        request = pb.CompactAllDataRequest()
+        if collection:
+            request.collection = collection
+        self._call("CompactAllData", request, None)
 
 
 def connect(address: str, ssh_host: str | None = None) -> Connection:

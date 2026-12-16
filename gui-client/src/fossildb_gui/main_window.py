@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -62,6 +63,31 @@ class _ExportDialog(QDialog):
 
     def values(self) -> tuple[str, str | None]:
         return self._directory.text().strip(), self._options.text().strip() or None
+
+
+class _CompactDialog(QDialog):
+    """Asks whether to compact all collections or a single one."""
+
+    ALL = "All collections"
+
+    def __init__(self, collections: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Compact All Data")
+        self._collection = QComboBox()
+        self._collection.addItems([self.ALL, *collections])
+        form = QFormLayout()
+        form.addRow("Compact:", self._collection)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+        self.setMinimumWidth(360)
+
+    def collection(self) -> str | None:
+        """The chosen collection, or None for all."""
+        return None if self._collection.currentIndex() == 0 else self._collection.currentText()
 
 
 class MainWindow(QMainWindow):
@@ -291,13 +317,30 @@ class MainWindow(QMainWindow):
         return ok and typed == require_text
 
     def _compact(self) -> None:
+        if not self.writes_enabled:
+            return
+        # Servers that can't list their collections are older and would ignore a single collection
+        info = self._overview.info
+        collection = None
+        if info is not None and info.collections:
+            dialog = _CompactDialog([c.name for c in info.collections], self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            collection = dialog.collection()
+        target = f"collection {collection}" if collection else "all collections"
         if self.confirm_write(
             "Compact All Data",
-            "Rewrite all data files of the database? This removes deleted and overwritten entries and converts old "
-            "files to the current compression.\n\nIt causes heavy disk load and can take hours on large databases. "
-            "Backups and restores are not possible while it runs.",
+            f"Compact the data of {target}? This removes deleted entries and converts old files to the current "
+            "compression. It works through the data in chunks and skips those that are already clean, so writes "
+            "continue meanwhile.\n\nIt causes heavy disk load and can take hours on large databases. "
+            "Restoring from a backup is not possible while it runs.\n\nNote that older fossildb versions will compact "
+            "all collections even when just one is selected here.",
         ):
-            self._run_operation("Compaction", self._connection.compact_all_data, lambda _: "Compaction finished")
+            self._run_operation(
+                "Compaction",
+                lambda: self._connection.compact_all_data(collection),
+                lambda _: f"Compaction of {target} finished",
+            )
 
     def _backup(self) -> None:
         if self.confirm_write(

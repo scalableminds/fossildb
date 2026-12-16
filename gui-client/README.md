@@ -54,9 +54,9 @@ the first start, and again whenever that file changes.
   - Tabs that don't apply to a value, e.g. Text for binary data, are disabled.
   - Download as a file.
 - **Writes** (off by default, Database → Enable Writes, per window): delete a version, delete all versions of a key,
-  delete all keys with a prefix, compact all data, create a backup (replaces the previous one; the server keeps only
-  the newest), export the database into a new directory on the server. Each asks for confirmation; deleting by
-  prefix shows how many keys match and requires typing the prefix.
+  delete all keys with a prefix, compact all data or a single collection, create a backup (replaces the previous
+  one; the server keeps only the newest), export the database into a new directory on the server. Each asks for
+  confirmation; deleting by prefix shows how many keys match and requires typing the prefix.
 
 ## SSH tunnels
 

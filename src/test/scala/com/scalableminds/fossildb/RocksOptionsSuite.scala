@@ -100,11 +100,11 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
   }
 
   it should "rewrite bottommost files with the current options" in {
-    // Write uncompressed files to the bottommost level
+    // Write lz4 files to the bottommost level, which should use zstd
     RocksDB.loadLibrary()
     dataDir.toFile.mkdirs()
     Using.Manager { use =>
-      val columnOptions = use(new ColumnFamilyOptions().setCompressionType(CompressionType.NO_COMPRESSION))
+      val columnOptions = use(new ColumnFamilyOptions().setCompressionType(CompressionType.LZ4_COMPRESSION))
       val descriptors = (RocksDB.DEFAULT_COLUMN_FAMILY +: columnFamilies.map(_.getBytes)).map(new ColumnFamilyDescriptor(_, columnOptions))
       val handles = new java.util.ArrayList[ColumnFamilyHandle]
       val db = use(RocksDB.open(use(new DBOptions().setCreateIfMissing(true).setCreateMissingColumnFamilies(true)), dataDir.toString, descriptors.asJava, handles))
@@ -112,7 +112,7 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
       db.put(handles.get(1), VersionedKey("aKey", 0).toString.getBytes, compressibleValue)
       db.compactRange(handles.get(1))
     }.get
-    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("NoCompression"))
+    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("LZ4"))
 
     val storeManager = new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB)
     try {
@@ -122,8 +122,7 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     } finally {
       storeManager.close
     }
-    val compressionNames = sstFileProperties().map(RocksDBStore.compressionName)
-    assert(compressionNames.nonEmpty && compressionNames.forall(_ != "NoCompression"))
+    assert(sstFileProperties().map(RocksDBStore.compressionName) == Seq("ZSTD"))
   }
 
   it should "compress with lz4, and zstd for the bottommost level, without a config file" in {
@@ -184,6 +183,32 @@ class RocksOptionsSuite extends AnyFlatSpec with BeforeAndAfterEach with TestHel
     assertThrows[Exception] {
       new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB)
     }
+  }
+
+  private def maxBackgroundJobsInOptionsFile(): Int =
+    Using.resources(new DBOptions(), new ConfigOptions()) { (options, configOptions) =>
+      val cfListRef: mutable.Buffer[ColumnFamilyDescriptor] = mutable.Buffer()
+      org.rocksdb.OptionsUtil.loadLatestOptions(configOptions, dataDir.toString, options, cfListRef.asJava)
+      options.maxBackgroundJobs()
+    }
+
+  "maxBackgroundJobs" should "default to 8 without a config file" in {
+    new StoreManager(dataDir, backupDir, columnFamilies, None, ConfigDefaults.blockCacheSizeMB).close
+    assert(maxBackgroundJobsInOptionsFile() == 8)
+  }
+
+  it should "use the value from the config file if not set" in {
+    val file = new File(testTempDir, "testConfig.ini")
+    writeToFile(file, "[Version]\n  rocksdb_version=5.11.3\n  options_file_version=1.1\n\n[DBOptions]\n  max_background_jobs=3\n\n[CFOptions \"default\"]\n\n")
+    new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB).close
+    assert(maxBackgroundJobsInOptionsFile() == 3)
+  }
+
+  it should "override the value from the config file if set" in {
+    val file = new File(testTempDir, "testConfig.ini")
+    writeToFile(file, "[Version]\n  rocksdb_version=5.11.3\n  options_file_version=1.1\n\n[DBOptions]\n  max_background_jobs=3\n\n[CFOptions \"default\"]\n\n")
+    new StoreManager(dataDir, backupDir, columnFamilies, Some(file.getPath), ConfigDefaults.blockCacheSizeMB, maxBackgroundJobs = Some(5)).close
+    assert(maxBackgroundJobsInOptionsFile() == 5)
   }
 
   // Number of files per level of collectionA's column family, opened read-only (which never moves files)

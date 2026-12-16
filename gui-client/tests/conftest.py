@@ -16,7 +16,7 @@ class FakeFossilDB(pb_grpc.FossilDBServicer):
     def __init__(self, legacy: bool = False):
         self.legacy = legacy
         self.data: dict[str, dict[str, dict[int, bytes]]] = {"collectionA": {}, "collectionB": {}}
-        self.compactions = 0
+        self.compactions: list[str | None] = []  # the collection of each compaction, None for all
         self.backups = 0
         self.exports: list[tuple[str, str | None]] = []
         self.multiple_versions_requests = 0
@@ -151,7 +151,7 @@ class FakeFossilDB(pb_grpc.FossilDBServicer):
         return pb.ExportDBReply(success=True)
 
     def CompactAllData(self, request, context):
-        self.compactions += 1
+        self.compactions.append(request.collection if request.HasField("collection") else None)
         return pb.CompactAllDataReply(success=True)
 
 

@@ -9,6 +9,8 @@
  - New API endpoint `GetMultipleKeysByList`. [#52](https://github.com/scalableminds/fossildb/pull/52)
 
 ## Changed
+- `CompactAllData` can be called for a single collection (new optional `collection` field). It also now compacts the data in chunks of about 10 GB, and without blocking other automatic compactions. [#84](https://github.com/scalableminds/fossildb/pull/84)
+- RocksDB now runs up to 8 background jobs (`--maxBackgroundJobs`) instead of 2, so once compactions fall behind, several run in parallel instead of one long compaction blocking all others and stalling writes. With `--rocksOptionsFile`, the value from that file applies unless `--maxBackgroundJobs` is set. [#84](https://github.com/scalableminds/fossildb/pull/84)
 - New SST files use lz4 compression, and zstd for the bottommost level, instead of snappy for all levels. Existing snappy files stay readable, but are only converted when a compaction rewrites them, which may never happen for old data. Run `CompactAllData` to convert all files at once. See [Compression](README.md#compression). [#66](https://github.com/scalableminds/fossildb/pull/66)
 
 ## Breaking Changes
